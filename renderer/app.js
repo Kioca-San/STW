@@ -6,22 +6,25 @@ const HEADER_HEIGHT = 66;
 
 const THEMES = {
   p3: {
-    name: 'Tartarus Blue', short: 'TARTARUS BLUE / BLUE HOUR',
+    name: 'Tartarus Blue', short: 'PERSONA 3 RELOAD / BLUE HOUR',
     kicker: 'THE BLUE HOUR', tagline: 'Погрузись в море открытий',
-    preview: '../assets/persona-menu-p3.jpg',
-    description: 'Persona 3 Reload · глубокий синий · циан',
+    overline: 'MOONLIGHT / BLUE HOUR', menuTitle: 'TARTARUS / ВЫБЕРИ МАРШРУТ',
+    preview: '../assets/persona-wall-p3.jpg',
+    description: 'Persona 3 Reload · синие диагонали · циановые команды',
   },
   p4: {
-    name: 'Midnight Yellow', short: 'MIDNIGHT YELLOW / CHANNEL 4',
-    kicker: 'MIDNIGHT CHANNEL', tagline: 'Найди свой следующий канал',
-    preview: '../assets/persona-menu-p4.jpg',
-    description: 'Чёрный фон · жёлтые блоки · ретро-поп',
+    name: 'Midnight Yellow', short: 'PERSONA 4 / MIDNIGHT CHANNEL',
+    kicker: 'MIDNIGHT CHANNEL', tagline: 'Поймай сигнал и выбери маршрут',
+    overline: 'CHANNEL 04 / TV WORLD', menuTitle: 'MIDNIGHT CHANNEL / SELECT',
+    preview: '../assets/persona-wall-p4.jpg',
+    description: 'Persona 4 · чёрные вырезы · жёлтая типографика',
   },
   p5: {
-    name: 'Phantom Red', short: 'PHANTOM RED / TAKE YOUR HEART',
+    name: 'Phantom Red', short: 'PERSONA 5 / TAKE YOUR HEART',
     kicker: 'TAKE YOUR HEART', tagline: 'Вырвись за пределы привычного',
-    preview: '../assets/persona-menu-p5.jpg',
-    description: 'Persona 5 · алый · графичный чёрно-белый контраст',
+    overline: 'THE PHANTOMS / STW', menuTitle: 'THE PHANTOMS / CHOOSE A COMMAND',
+    preview: '../assets/persona-wall-p5.jpg',
+    description: 'Persona 5 · красные ленты · чёрно-белый комиксный контраст',
   },
 };
 const ENGINES = {
@@ -203,6 +206,8 @@ function applyTheme(theme) {
   document.body.classList.toggle('reduce-motion', Boolean(settings.reduceMotion));
   $('#sp-kicker').textContent = THEMES[theme].kicker;
   $('#sp-tagline').textContent = THEMES[theme].tagline;
+  $('#sp-origin').textContent = THEMES[theme].overline;
+  $('#command-title').textContent = THEMES[theme].menuTitle;
   $('#theme-footer').textContent = THEMES[theme].short;
   renderThemePips();
   syncTabPosition();
@@ -260,7 +265,7 @@ function createCommandItems(query = '') {
   const commands = [
     { id: 'newtab', title: 'Новая вкладка', subtitle: 'Открыть новую стартовую страницу', icon: '+' },
     { id: 'search', title: 'Поиск в сети', subtitle: 'Перейти или искать введённый запрос', icon: '⌕' },
-    { id: 'theme', title: 'Сменить тему Persona', subtitle: THEMES[settings.theme]?.name || 'Переключить цветовую тему', icon: '✳' },
+    { id: 'theme', title: 'Сменить тему Persona', subtitle: THEMES[settings.theme]?.name || 'Переключить оформление Persona', icon: '✳' },
     { id: 'tabs', title: 'Показать вкладки', subtitle: `${tabs.length} открыто`, icon: '▤' },
     { id: 'history', title: 'Открыть историю', subtitle: 'Недавние страницы', icon: '↺' },
     { id: 'bookmarks', title: 'Открыть закладки', subtitle: 'Сохранённые сайты', icon: '★' },

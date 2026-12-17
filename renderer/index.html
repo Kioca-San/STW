@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: http: https:; script-src 'self'">
   <title>STW</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="persona-themes.css">
 </head>
 <body data-theme="p3">
   <!-- One compact draggable browser rail: navigation, address, useful actions and window controls. -->
@@ -86,7 +87,7 @@
 
       <div class="sp-layout">
         <section class="sp-identity">
-          <div class="sp-overline"><span>STW / CHROMIUM PROJECT</span><span class="sp-index">NO. 01</span></div>
+          <div class="sp-overline"><span id="sp-origin">STW / CHROMIUM PROJECT</span><span class="sp-index">NO. 01</span></div>
           <div class="sp-logo-row"><img class="sp-butterfly" src="../assets/stw-butterfly.svg" alt=""><h1 class="sp-logo">STW</h1><span class="sp-logo-slash">//</span></div>
           <p id="sp-tagline" class="sp-tagline">Navigate the Sea of the Heart</p>
           <form id="sp-search" autocomplete="off">
@@ -103,7 +104,7 @@
         </section>
 
         <section class="command-panel">
-          <div class="command-heading"><span>MAIN MENU</span><span class="command-spark">✳</span></div>
+          <div class="command-heading"><span id="command-title">MAIN MENU</span><span class="command-spark">✳</span></div>
           <nav id="home-menu" aria-label="Главное меню браузера"></nav>
           <div class="command-foot"><span>↑ ↓  ВЫБРАТЬ</span><span>ENTER  ОТКРЫТЬ</span></div>
         </section>
