@@ -30,13 +30,13 @@ jobs:
       - name: Check JavaScript syntax
         run: npm run check
 
-      - name: Build Windows EXE files
-        run: npm run dist -- --win
+      - name: Build portable Windows EXE
+        run: npm run dist -- --win portable
 
-      - name: Upload Windows builds
+      - name: Upload Windows build
         uses: actions/upload-artifact@v4
         with:
-          name: STW-Windows-EXE
+          name: STW-Windows-Portable
           path: dist/*.exe
           if-no-files-found: error
           retention-days: 30

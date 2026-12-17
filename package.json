@@ -22,12 +22,7 @@
       "assets/**/*",
       "package.json"
     ],
-    "win": {
-      "target": [
-        "nsis",
-        "portable"
-      ]
-    },
+    "win": { "target": "portable" },
     "mac": {
       "target": "dmg"
     },
