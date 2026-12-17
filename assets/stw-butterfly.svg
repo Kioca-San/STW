@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">STW blue butterfly</title>
+  <g fill="#00d9ff">
+    <path d="M59 55 18 14 7 21l7 34 29 21 16-5z"/>
+    <path d="m69 55 41-41 11 7-7 34-29 21-16-5z"/>
+    <path d="m59 73-15 5-19 30 25-7 13-22z"/>
+    <path d="m69 73 15 5 19 30-25-7-13-22z"/>
+    <path d="M61 50 56 30l8-12 8 12-5 20v33l-3 13-3-13z"/>
+    <path d="M60 40 43 20l-2-9 8 5 13 17z"/>
+    <path d="m68 40 17-20 2-9-8 5-13 17z"/>
+  </g>
+</svg>

@@ -1,4 +1,4 @@
-name: Build STW Windows EXE
+name: Build STW Windows portable EXE
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Windows installer and portable app
+    name: Windows portable app
     runs-on: windows-latest
     steps:
       - name: Check out STW

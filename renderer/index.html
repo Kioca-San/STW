@@ -11,7 +11,7 @@
   <!-- One compact draggable browser rail: navigation, address, useful actions and window controls. -->
   <header id="topbar">
     <button class="brand" id="brand" title="На стартовую страницу" aria-label="STW — на главную">
-      <span class="brand-mark">S</span><span class="brand-name">STW</span>
+      <img class="brand-butterfly" src="../assets/stw-butterfly.svg" alt=""><span class="brand-name">STW</span>
     </button>
 
     <div class="nav-group">
@@ -44,6 +44,12 @@
       <button class="icon-btn" id="theme-btn" title="Сменить тему" aria-label="Сменить тему">
         <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.4 0 2-.9 2-2 0-1.2-1-1.8-1-3 0-1.2 1-2 2.5-2H18a3 3 0 0 0 3-3c0-4.4-4-8-9-8z"/><circle cx="7.5" cy="10.5" r="1.25"/><circle cx="12" cy="7.5" r="1.25"/><circle cx="16.5" cy="10.5" r="1.25"/></svg>
       </button>
+      <button class="icon-btn media-btn" id="pip-btn" title="Picture-in-Picture · Ctrl+Shift+P" aria-label="Picture-in-Picture">
+        <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="M12 11h6v5h-6z"/><path d="M6 8h4"/></svg>
+      </button>
+      <button class="icon-btn media-btn" id="split-btn" title="Разделить окно · Split View" aria-label="Split View">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><path d="M12 4v16"/></svg>
+      </button>
       <button class="icon-btn tabs-trigger" id="tabs-btn" title="Вкладки · Ctrl+T" aria-label="Показать вкладки">
         <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M7 5V3h10v2M7 10h10M7 14h6"/></svg>
         <span id="tabs-count">1</span>
@@ -71,7 +77,7 @@
   <!-- Persona-inspired command hub shown in each new tab. -->
   <main id="startpage" hidden>
     <div class="sp-wallpaper"></div>
-    <div class="sp-grain"></div>
+    <div class="sp-patterns" aria-hidden="true"></div><div class="sp-grain"></div>
     <div class="sp-shell">
       <div class="sp-topline">
         <div class="sp-edition"><span class="edition-mark"></span><span id="sp-kicker">THE SEA OF THE HEART</span></div>
@@ -81,7 +87,7 @@
       <div class="sp-layout">
         <section class="sp-identity">
           <div class="sp-overline"><span>STW / CHROMIUM PROJECT</span><span class="sp-index">NO. 01</span></div>
-          <div class="sp-logo-row"><h1 class="sp-logo">STW</h1><span class="sp-logo-slash">//</span></div>
+          <div class="sp-logo-row"><img class="sp-butterfly" src="../assets/stw-butterfly.svg" alt=""><h1 class="sp-logo">STW</h1><span class="sp-logo-slash">//</span></div>
           <p id="sp-tagline" class="sp-tagline">Navigate the Sea of the Heart</p>
           <form id="sp-search" autocomplete="off">
             <span class="search-index">01</span>
@@ -112,7 +118,7 @@
   </main>
 
   <!-- Right-side drawer is shared by tabs, history, downloads, bookmarks and settings. -->
-  <aside id="panel" hidden>
+  <aside id="panel" data-tab-position="right" hidden>
     <div class="panel-topline"><span id="panel-eyebrow">STW / ARCHIVE</span><span id="panel-count"></span></div>
     <div class="panel-head">
       <div><h2 id="panel-title">Вкладки</h2><p id="panel-subtitle">ТВОИ ОТКРЫТЫЕ МИРЫ</p></div>
@@ -130,6 +136,18 @@
     <div class="panel-body" id="panel-body"></div>
     <div class="panel-bottom"><span>STW / PERSONAL BROWSER</span><span>ESC · ЗАКРЫТЬ</span></div>
   </aside>
+
+  <button id="tab-edge-rail" aria-label="Показать боковую панель вкладок" title="Вкладки"></button>
+
+  <div id="command-palette" hidden>
+    <div class="palette-backdrop"></div>
+    <section class="palette-dialog" role="dialog" aria-modal="true" aria-labelledby="palette-title">
+      <div class="palette-header"><span id="palette-title">STW / COMMAND LINE</span><button id="palette-close" aria-label="Закрыть палитру">×</button></div>
+      <div class="palette-input-wrap"><span>⌕</span><input id="command-input" type="text" autocomplete="off" placeholder="Команда, вкладка или сайт…"><kbd>ESC</kbd></div>
+      <div id="command-results" role="listbox"></div>
+      <div class="palette-foot"><span>↑ ↓  ВЫБРАТЬ</span><span>ENTER  ВЫПОЛНИТЬ</span><span>CTRL K  ПАЛИТРА</span></div>
+    </section>
+  </div>
 
   <div id="menu" hidden>
     <div class="menu-kicker">QUICK ACCESS / STW</div>
@@ -151,6 +169,7 @@
     <button id="find-close" title="Закрыть">×</button>
   </div>
 
+  <div id="toast" role="status" aria-live="polite" hidden></div>
   <div id="wipe" hidden></div>
   <script src="app.js"></script>
 </body>

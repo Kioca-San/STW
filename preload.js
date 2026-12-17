@@ -10,12 +10,13 @@ contextBridge.exposeInMainWorld('stw', {
   close: () => ipcRenderer.invoke('window:close'),
   isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
   setLayout: (height) => ipcRenderer.invoke('layout:set', height),
-  setViewLayout: (visible, panelWidth = 0) => ipcRenderer.invoke('view:set-layout', visible, panelWidth),
+  setViewLayout: (visible, panelExtent = 0, position = 'right') => ipcRenderer.invoke('view:set-layout', visible, panelExtent, position),
 
   // Tabs
   newTab: (url) => ipcRenderer.invoke('tab:new', url),
   closeTab: (id) => ipcRenderer.invoke('tab:close', id),
   closeOtherTabs: (id) => ipcRenderer.invoke('tab:close-others', id),
+  reorderTabs: (sourceId, targetId) => ipcRenderer.invoke('tab:reorder', sourceId, targetId),
   activateTab: (id) => ipcRenderer.invoke('tab:activate', id),
   onTabsUpdated: (callback) => on('tabs-updated', callback),
 
@@ -29,6 +30,8 @@ contextBridge.exposeInMainWorld('stw', {
   find: (query, options) => ipcRenderer.invoke('nav:find', query, options),
   stopFind: () => ipcRenderer.invoke('nav:stop-find'),
   setZoom: (factor) => ipcRenderer.invoke('nav:set-zoom', factor),
+  pictureInPicture: () => ipcRenderer.invoke('media:picture-in-picture'),
+  toggleSplitView: () => ipcRenderer.invoke('view:toggle-split'),
   onFindResult: (callback) => on('find-result', callback),
 
   // History
@@ -55,13 +58,18 @@ contextBridge.exposeInMainWorld('stw', {
   setSettings: (partial) => ipcRenderer.invoke('settings:set', partial),
   resetSettings: () => ipcRenderer.invoke('settings:reset'),
   chooseDownloadPath: () => ipcRenderer.invoke('settings:choose-download-path'),
+  chooseZapretPath: () => ipcRenderer.invoke('settings:choose-zapret-path'),
+  restartZapret: () => ipcRenderer.invoke('zapret:restart'),
+  getZapretStatus: () => ipcRenderer.invoke('zapret:get-status'),
   clearBrowsingData: () => ipcRenderer.invoke('privacy:clear-data'),
   onSettingsUpdated: (callback) => on('settings-updated', callback),
+  onZapretStatus: (callback) => on('zapret-status', callback),
 
   // Renderer actions requested while a site has focus
   onFocusAddress: (callback) => ipcRenderer.on('focus-address', callback),
   onOpenPanel: (callback) => on('open-panel', callback),
   onOpenFind: (callback) => ipcRenderer.on('open-find', callback),
+  onOpenCommandPalette: (callback) => ipcRenderer.on('open-command-palette', callback),
   onToggleBookmark: (callback) => ipcRenderer.on('toggle-bookmark', callback),
   onWindowState: (callback) => on('window-state', callback),
 });

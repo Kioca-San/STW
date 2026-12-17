@@ -6,22 +6,22 @@ const HEADER_HEIGHT = 66;
 
 const THEMES = {
   p3: {
-    name: 'Persona 3 Reload', short: 'P3 / BLUE HOUR',
-    kicker: 'THE SEA OF THE HEART', tagline: 'Погрузись в море открытий',
+    name: 'Tartarus Blue', short: 'TARTARUS BLUE / BLUE HOUR',
+    kicker: 'THE BLUE HOUR', tagline: 'Погрузись в море открытий',
     preview: '../assets/persona-menu-p3.jpg',
-    description: 'Синий океан · циан · лунный свет',
+    description: 'Persona 3 Reload · глубокий синий · циан',
   },
   p4: {
-    name: 'Persona 4 Revival', short: 'P4 / MIDNIGHT CHANNEL',
+    name: 'Midnight Yellow', short: 'MIDNIGHT YELLOW / CHANNEL 4',
     kicker: 'MIDNIGHT CHANNEL', tagline: 'Найди свой следующий канал',
     preview: '../assets/persona-menu-p4.jpg',
-    description: 'Золото · телевизионный шум · ретро-поп',
+    description: 'Чёрный фон · жёлтые блоки · ретро-поп',
   },
   p5: {
-    name: 'Persona 5 Royal', short: 'P5 / TAKE YOUR HEART',
+    name: 'Phantom Red', short: 'PHANTOM RED / TAKE YOUR HEART',
     kicker: 'TAKE YOUR HEART', tagline: 'Вырвись за пределы привычного',
     preview: '../assets/persona-menu-p5.jpg',
-    description: 'Алый · графика · дерзкий контраст',
+    description: 'Persona 5 · алый · графичный чёрно-белый контраст',
   },
 };
 const ENGINES = {
@@ -64,7 +64,7 @@ const formatSize = (bytes) => {
 
 let tabs = [];
 let activeTabId = null;
-let settings = { theme: 'p3', searchEngine: 'yandex', zoomFactor: 1 };
+let settings = { theme: 'p3', searchEngine: 'yandex', zoomFactor: 1, tabPosition: 'right', autoHideSideTabs: true, adBlockEnabled: true, zapretEnabled: false, zapretPreset: 'youtube', zapretPath: '' };
 let panelMode = null;
 let bookmarks = [];
 let historyEntries = [];
@@ -79,15 +79,48 @@ let themeWipeActive = false;
 let panelRenderToken = 0;
 let findQuery = '';
 let selectedHomeIndex = 0;
+let splitView = false;
+let splitTabIds = [];
+let draggedTabId = null;
+let panelCloseTimer = null;
+let toastTimer = null;
+let commandSelection = 0;
+let commandItems = [];
+let zapretStatus = { state: 'stopped', detail: 'Проверяем состояние…' };
 
 const activeTab = () => tabs.find((tab) => tab.id === activeTabId) || null;
 
 /* ── Native WebContentsView layout / browser chrome ──────────────── */
+function syncTabPosition() {
+  const position = ['top', 'bottom', 'left', 'right'].includes(settings.tabPosition) ? settings.tabPosition : 'right';
+  document.body.dataset.tabPosition = position;
+  $('#panel').dataset.tabPosition = position;
+  const isSide = position === 'left' || position === 'right';
+  const useRail = isSide && settings.autoHideSideTabs;
+  $('#tab-edge-rail').hidden = !useRail || (panelMode === 'tabs' && !$('#panel').hidden);
+  $('#panel').classList.toggle('tab-mode', panelMode === 'tabs');
+  return position;
+}
 function syncViewLayout() {
   const panelVisible = Boolean(panelMode && !$('#panel').hidden);
-  const panelWidth = panelVisible ? Math.min(440, Math.max(0, window.innerWidth - 320)) : 0;
-  const popoverVisible = !$('#menu').hidden || !$('#suggestions').hidden || themeWipeActive;
-  stw.setViewLayout(!popoverVisible, panelWidth);
+  const position = syncTabPosition();
+  let panelExtent = 0;
+  let panelPosition = 'right';
+  if (panelVisible) {
+    if (panelMode === 'tabs') {
+      panelPosition = position;
+      panelExtent = position === 'top' || position === 'bottom' ? 176 : Math.min(350, Math.max(0, window.innerWidth - 320));
+    } else {
+      panelPosition = 'right';
+      panelExtent = Math.min(440, Math.max(0, window.innerWidth - 320));
+    }
+  } else if (settings.autoHideSideTabs && (position === 'left' || position === 'right')) {
+    // Leave a 5px sliver of the web view exposed so its edge trigger is reachable.
+    panelPosition = position;
+    panelExtent = 5;
+  }
+  const popoverVisible = !$('#menu').hidden || !$('#suggestions').hidden || !$('#command-palette').hidden || themeWipeActive;
+  stw.setViewLayout(!popoverVisible, panelExtent, panelPosition);
 }
 function updateProgress(tab) {
   const bar = $('#progress-bar');
@@ -121,6 +154,9 @@ function renderTabs() {
   lock.classList.toggle('insecure', Boolean(tab?.url && !secure));
   lock.title = tab?.url ? (secure ? 'Защищённое соединение' : 'Подключение без HTTPS') : 'STW';
   $('#startpage').hidden = !(tab && tab.isNewTab);
+  $('#split-btn').classList.toggle('active', splitView);
+  $('#split-btn').title = splitView ? 'Выключить Split View' : 'Разделить окно · Split View';
+  $('#split-btn').disabled = tabs.filter((entry) => !entry.isNewTab).length < 2 && !splitView;
   $('#bookmark-btn').classList.toggle('saved', Boolean(tab?.url && bookmarks.some((item) => item.url === tab.url)));
   updateProgress(tab);
   if (panelMode === 'tabs') renderPanel();
@@ -169,6 +205,7 @@ function applyTheme(theme) {
   $('#sp-tagline').textContent = THEMES[theme].tagline;
   $('#theme-footer').textContent = THEMES[theme].short;
   renderThemePips();
+  syncTabPosition();
   if (panelMode === 'settings') renderPanel();
 }
 function switchTheme(theme) {
@@ -208,6 +245,118 @@ $('#sp-search').addEventListener('submit', (event) => {
   event.preventDefault();
   const query = $('#sp-search-input').value.trim();
   if (query) stw.go(query);
+});
+
+/* ── Persona command palette (Ctrl+K) ────────────────────────────── */
+function showToast(message) {
+  const toast = $('#toast');
+  toast.textContent = String(message || '');
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3000);
+}
+function createCommandItems(query = '') {
+  const q = query.trim().toLocaleLowerCase();
+  const commands = [
+    { id: 'newtab', title: 'Новая вкладка', subtitle: 'Открыть новую стартовую страницу', icon: '+' },
+    { id: 'search', title: 'Поиск в сети', subtitle: 'Перейти или искать введённый запрос', icon: '⌕' },
+    { id: 'theme', title: 'Сменить тему Persona', subtitle: THEMES[settings.theme]?.name || 'Переключить цветовую тему', icon: '✳' },
+    { id: 'tabs', title: 'Показать вкладки', subtitle: `${tabs.length} открыто`, icon: '▤' },
+    { id: 'history', title: 'Открыть историю', subtitle: 'Недавние страницы', icon: '↺' },
+    { id: 'bookmarks', title: 'Открыть закладки', subtitle: 'Сохранённые сайты', icon: '★' },
+    { id: 'downloads', title: 'Открыть загрузки', subtitle: 'Файлы на устройстве', icon: '↓' },
+    { id: 'settings', title: 'Открыть настройки', subtitle: 'Темы, вкладки, приватность и Zapret', icon: '⚙' },
+    { id: 'split', title: splitView ? 'Выключить Split View' : 'Включить Split View', subtitle: 'Показать две открытые вкладки рядом', icon: '◫' },
+    { id: 'pip', title: 'Picture-in-Picture', subtitle: 'Вынести видео в отдельное мини-окно', icon: '▣' },
+  ];
+  if (q) commands.unshift({ id: 'navigate', title: `Открыть или найти «${query.trim()}»`, subtitle: 'Адрес сайта или поисковый запрос', icon: '↗', query: query.trim() });
+  const tabItems = tabs.map((tab) => ({
+    id: `tab:${tab.id}`, title: tab.title || 'Новая вкладка',
+    subtitle: tab.isNewTab ? 'STW / Стартовая страница' : hostOf(tab.url), icon: tab.favicon ? '◉' : letterOf(tab.title || tab.url),
+    tabId: tab.id,
+  }));
+  const bookmarkItems = bookmarks.map((bookmark) => ({
+    id: `bookmark:${bookmark.url}`, title: bookmark.title || hostOf(bookmark.url), subtitle: bookmark.url, icon: '★', url: bookmark.url,
+  }));
+  return [...commands, ...tabItems, ...bookmarkItems].filter((item) => !q
+    || item.title.toLocaleLowerCase().includes(q)
+    || item.subtitle.toLocaleLowerCase().includes(q)
+    || item.id.toLocaleLowerCase().includes(q));
+}
+function renderCommandResults() {
+  const query = $('#command-input').value;
+  commandItems = createCommandItems(query);
+  commandSelection = Math.max(0, Math.min(commandSelection, commandItems.length - 1));
+  $('#command-results').innerHTML = commandItems.length ? commandItems.map((item, index) => `
+    <button class="command-result ${index === commandSelection ? 'selected' : ''}" role="option" aria-selected="${index === commandSelection}" data-command-index="${index}">
+      <span class="command-result-icon">${escapeHTML(item.icon)}</span>
+      <span class="command-result-copy"><span class="command-result-title">${escapeHTML(item.title)}</span><span class="command-result-sub">${escapeHTML(item.subtitle)}</span></span>
+      ${item.id.startsWith('tab:') ? '<kbd>ВКЛАДКА</kbd>' : ''}
+    </button>`).join('') : '<div class="palette-empty">Ничего не найдено.</div>';
+  $$('.command-result').forEach((button) => button.addEventListener('mouseenter', () => {
+    commandSelection = Number(button.dataset.commandIndex);
+    $$('.command-result').forEach((row, index) => row.classList.toggle('selected', index === commandSelection));
+  }));
+  $$('.command-result').forEach((button) => button.addEventListener('click', () => runCommand(commandItems[Number(button.dataset.commandIndex)])));
+}
+function openCommandPalette() {
+  clearTimeout(panelCloseTimer);
+  if (panelMode === 'find') stw.stopFind();
+  panelMode = null;
+  $('#panel').hidden = true;
+  $('#menu').hidden = true;
+  hideSuggestions();
+  $('#command-palette').hidden = false;
+  $('#command-input').value = '';
+  commandSelection = 0;
+  renderCommandResults();
+  syncViewLayout();
+  $('#command-input').focus();
+}
+function closeCommandPalette() {
+  $('#command-palette').hidden = true;
+  syncViewLayout();
+}
+async function runCommand(item) {
+  if (!item) return;
+  closeCommandPalette();
+  if (item.id === 'navigate') stw.go(item.query);
+  else if (item.id === 'newtab') stw.newTab();
+  else if (item.id === 'search') { address.focus(); address.select(); }
+  else if (item.id === 'theme') {
+    const keys = Object.keys(THEMES);
+    switchTheme(keys[(keys.indexOf(settings.theme) + 1) % keys.length]);
+  } else if (['tabs', 'history', 'bookmarks', 'downloads', 'settings'].includes(item.id)) openPanel(item.id);
+  else if (item.id === 'split') await toggleSplitView();
+  else if (item.id === 'pip') await togglePictureInPicture();
+  else if (item.id.startsWith('tab:')) stw.activateTab(item.tabId);
+  else if (item.id.startsWith('bookmark:')) stw.go(item.url);
+}
+function togglePictureInPicture() {
+  stw.pictureInPicture().then((ok) => { if (!ok) showToast('На этой странице нет доступного видео для Picture-in-Picture.'); });
+}
+async function toggleSplitView() {
+  const result = await stw.toggleSplitView();
+  if (!result?.ok) showToast(result?.reason || 'Не удалось включить Split View.');
+}
+$('#command-input').addEventListener('input', () => { commandSelection = 0; renderCommandResults(); });
+$('#command-input').addEventListener('keydown', (event) => {
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    commandSelection = (commandSelection + (event.key === 'ArrowDown' ? 1 : -1) + commandItems.length) % Math.max(1, commandItems.length);
+    renderCommandResults();
+    $('#command-results .selected')?.scrollIntoView({ block: 'nearest' });
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    runCommand(commandItems[commandSelection]);
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    closeCommandPalette();
+  }
+});
+$('#palette-close').addEventListener('click', closeCommandPalette);
+$('#command-palette').addEventListener('click', (event) => {
+  if (event.target.classList.contains('palette-backdrop')) closeCommandPalette();
 });
 
 /* ── Address field and local suggestions ─────────────────────────── */
@@ -287,6 +436,8 @@ function openPanel(mode) {
   suggestionRequest++;
   suggestions.hidden = true;
   suggestionItems = [];
+  clearTimeout(panelCloseTimer);
+  $('#command-palette').hidden = true;
   panelMode = mode;
   $('#menu').hidden = true;
   $('#panel').hidden = false;
@@ -294,11 +445,13 @@ function openPanel(mode) {
   $('#panel-title').textContent = title;
   $('#panel-subtitle').textContent = subtitle;
   $('#panel-eyebrow').textContent = eyebrow;
+  syncTabPosition();
   $$('.panel-nav button').forEach((button) => button.classList.toggle('active', button.dataset.panel === mode));
   syncViewLayout();
   renderPanel();
 }
 function closePanel() {
+  clearTimeout(panelCloseTimer);
   if (panelMode === 'find') stw.stopFind();
   panelMode = null;
   $('#panel').hidden = true;
@@ -313,7 +466,7 @@ function renderTabList() {
   $('#panel-count').textContent = `${String(tabs.length).padStart(2, '0')} OPEN`;
   const closeActions = `<div class="panel-actions"><button class="panel-btn" id="panel-new-tab">＋ Новая вкладка</button><button class="panel-btn" id="close-other-tabs">Закрыть остальные</button></div>`;
   const rows = tabs.map((tab, index) => `
-    <div class="list-item ${tab.id === activeTabId ? 'active' : ''}" data-tab-id="${tab.id}" style="animation-delay:${Math.min(index * 22, 260)}ms">
+    <div class="list-item ${tab.id === activeTabId ? 'active' : ''}" data-tab-id="${tab.id}" draggable="true" style="animation-delay:${Math.min(index * 22, 260)}ms">
       ${tab.loading ? '<span class="li-ico">◌</span>' : faviconMarkup(tab)}
       <span class="li-main" data-select-tab="${tab.id}"><span class="li-title">${escapeHTML(tab.title || 'Новая вкладка')}</span><span class="li-sub">${escapeHTML(tab.isNewTab ? 'STW / START PAGE' : hostOf(tab.url))}${tab.hasError ? ' · ошибка соединения' : ''}</span></span>
       <button class="tab-close-button" data-close-tab="${tab.id}" title="Закрыть вкладку"><svg viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9"/></svg></button>
@@ -334,6 +487,26 @@ async function renderPanel() {
       closePanel();
     }));
     $$('[data-close-tab]').forEach((button) => button.addEventListener('click', () => stw.closeTab(Number(button.dataset.closeTab))));
+    $$('[data-tab-id]').forEach((row) => {
+      row.addEventListener('auxclick', (event) => {
+        if (event.button === 1) { event.preventDefault(); stw.closeTab(Number(row.dataset.tabId)); }
+      });
+      row.addEventListener('dragstart', (event) => {
+        draggedTabId = Number(row.dataset.tabId);
+        row.classList.add('dragging');
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', String(draggedTabId));
+      });
+      row.addEventListener('dragend', () => { draggedTabId = null; row.classList.remove('dragging'); $$('.drag-target').forEach((item) => item.classList.remove('drag-target')); });
+      row.addEventListener('dragover', (event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; row.classList.add('drag-target'); });
+      row.addEventListener('dragleave', () => row.classList.remove('drag-target'));
+      row.addEventListener('drop', (event) => {
+        event.preventDefault();
+        row.classList.remove('drag-target');
+        const sourceId = draggedTabId || Number(event.dataTransfer.getData('text/plain'));
+        if (sourceId && sourceId !== Number(row.dataset.tabId)) stw.reorderTabs(sourceId, Number(row.dataset.tabId));
+      });
+    });
     return;
   }
   if (mode === 'history') {
@@ -423,6 +596,7 @@ async function renderPanel() {
 function renderSettingsPanel(body = $('#panel-body'), token = ++panelRenderToken) {
   const selectedEngine = settings.searchEngine || 'yandex';
   const downloadFolder = settings.downloadPath || 'Системная папка «Загрузки»';
+  const zapretPath = settings.zapretPath || 'winws.exe не выбран';
   body.innerHTML = `
     <section class="set-group"><h3>ОФОРМЛЕНИЕ / PERSONA STYLES</h3><div class="theme-pick">
       ${Object.entries(THEMES).map(([key, theme]) => `<button class="theme-opt ${settings.theme === key ? 'current' : ''}" data-theme="${key}">
@@ -435,6 +609,16 @@ function renderSettingsPanel(body = $('#panel-body'), token = ++panelRenderToken
       <div class="settings-row"><span class="settings-copy"><span class="settings-label">Масштаб страниц</span><span class="settings-help">Работает также через Ctrl + / Ctrl −.</span></span>
         <input class="set-range" id="zoom-range" type="range" min="50" max="200" step="5" value="${Math.round((settings.zoomFactor || 1) * 100)}"><span class="range-value" id="zoom-value">${Math.round((settings.zoomFactor || 1) * 100)}%</span></div>
     </section>
+    <section class="set-group"><h3>ВКЛАДКИ / ПАНЕЛЬ</h3>
+      <div class="settings-row"><span class="settings-copy"><span class="settings-label">Расположение вкладок</span><span class="settings-help">Боковые панели выезжают от края окна.</span></span>
+        <select class="set-select" id="tab-position-select">
+          <option value="top" ${settings.tabPosition === 'top' ? 'selected' : ''}>Сверху</option>
+          <option value="bottom" ${settings.tabPosition === 'bottom' ? 'selected' : ''}>Снизу</option>
+          <option value="left" ${settings.tabPosition === 'left' ? 'selected' : ''}>Слева</option>
+          <option value="right" ${settings.tabPosition === 'right' ? 'selected' : ''}>Справа</option>
+        </select></div>
+      <div class="settings-row"><span class="settings-copy"><span class="settings-label">Автоскрытие боковой панели</span><span class="settings-help">Полоска у края 5 px; наведи курсор, чтобы показать вкладки.</span></span><button class="settings-toggle ${settings.autoHideSideTabs ? 'on' : ''}" data-setting="autoHideSideTabs" aria-label="Автоскрытие боковой панели"></button></div>
+    </section>
     <section class="set-group"><h3>ЗАПУСК И ЗАГРУЗКИ</h3>
       <div class="settings-row"><span class="settings-copy"><span class="settings-label">Восстанавливать вкладки</span><span class="settings-help">Открывать сайты из предыдущего сеанса.</span></span><button class="settings-toggle ${settings.restoreSession ? 'on' : ''}" data-setting="restoreSession" aria-label="Восстанавливать вкладки"></button></div>
       <div class="settings-row"><span class="settings-copy"><span class="settings-label">Спрашивать место сохранения</span><span class="settings-help">Показывать диалог для каждого файла.</span></span><button class="settings-toggle ${settings.askDownloadLocation ? 'on' : ''}" data-setting="askDownloadLocation" aria-label="Спрашивать место сохранения"></button></div>
@@ -443,13 +627,35 @@ function renderSettingsPanel(body = $('#panel-body'), token = ++panelRenderToken
     <section class="set-group"><h3>ПРИВАТНОСТЬ И УДОБСТВО</h3>
       <div class="settings-row"><span class="settings-copy"><span class="settings-label">Отправлять Do Not Track</span><span class="settings-help">Просьба сайтам не отслеживать тебя.</span></span><button class="settings-toggle ${settings.doNotTrack ? 'on' : ''}" data-setting="doNotTrack" aria-label="Отправлять Do Not Track"></button></div>
       <div class="settings-row"><span class="settings-copy"><span class="settings-label">Уменьшить анимации</span><span class="settings-help">Отключить переходы для более спокойного интерфейса.</span></span><button class="settings-toggle ${settings.reduceMotion ? 'on' : ''}" data-setting="reduceMotion" aria-label="Уменьшить анимации"></button></div>
+      <div class="settings-row"><span class="settings-copy"><span class="settings-label">Блокировать рекламу и трекеры</span><span class="settings-help">Локальный фильтр известных рекламных и аналитических доменов.</span></span><button class="settings-toggle ${settings.adBlockEnabled ? 'on' : ''}" data-setting="adBlockEnabled" aria-label="Блокировать рекламу и трекеры"></button></div>
       <div class="panel-actions"><button class="panel-btn danger" id="clear-all-data">Очистить историю, cookies и кэш</button><button class="panel-btn" id="reset-settings">Сбросить настройки</button></div>
     </section>
-    <section class="set-group"><h3>О STW</h3><span class="settings-help">STW Browser · Chromium · Персональные данные хранятся на этом устройстве.</span></section>`;
+    <section class="set-group"><h3>ОБХОД БЛОКИРОВОК / ZAPRET</h3>
+      <div class="settings-row"><span class="settings-copy"><span class="settings-label">Запускать Zapret</span><span class="settings-help">Windows попросит подтверждение UAC для winws.exe и WinDivert.</span></span><button class="settings-toggle ${settings.zapretEnabled ? 'on' : ''}" data-setting="zapretEnabled" aria-label="Запускать Zapret"></button></div>
+      <div class="settings-row"><span class="settings-copy"><span class="settings-label">Пресет</span><span class="settings-help">Профиль для выбранных доменов и портов.</span></span>
+        <select class="set-select" id="zapret-preset">
+          <option value="youtube" ${settings.zapretPreset === 'youtube' ? 'selected' : ''}>YouTube</option>
+          <option value="discord" ${settings.zapretPreset === 'discord' ? 'selected' : ''}>Discord</option>
+          <option value="all" ${settings.zapretPreset === 'all' ? 'selected' : ''}>Всё</option>
+        </select></div>
+      <div class="settings-row"><span class="settings-copy"><span class="settings-label">Исполняемый файл</span><span class="settings-help path-field" title="${escapeHTML(zapretPath)}">${escapeHTML(zapretPath)}</span></span><button id="choose-zapret-path" class="path-button">ВЫБРАТЬ</button></div>
+      <div class="zapret-status" id="zapret-status" data-state="${escapeHTML(zapretStatus.state)}">${escapeHTML(zapretStatus.detail || 'Запуск не выполнялся.')}</div>
+      <div class="panel-actions"><button class="panel-btn" id="zapret-restart">Перезапустить Zapret</button></div>
+      <p class="settings-help zapret-warning">STW не поставляет winws.exe/WinDivert и не скачивает их. Используй только доверенную официальную сборку Zapret; запуск фильтрует сетевые пакеты, требует прав администратора и может изменить сетевое поведение системы. Закрытие STW посылает контроллеру команду остановки.</p>
+    </section>
+    <section class="set-group"><h3>О STW</h3><span class="settings-help">STW Browser · Chromium · История, закладки и настройки хранятся локально.</span></section>`;
 
   $$('.theme-opt', body).forEach((button) => button.addEventListener('click', () => switchTheme(button.dataset.theme)));
   $('#engine-select', body).addEventListener('change', async (event) => {
     settings = await stw.setSettings({ searchEngine: event.target.value });
+  });
+  $('#tab-position-select', body).addEventListener('change', async (event) => {
+    settings = await stw.setSettings({ tabPosition: event.target.value });
+    syncTabPosition();
+    syncViewLayout();
+  });
+  $('#zapret-preset', body).addEventListener('change', async (event) => {
+    settings = await stw.setSettings({ zapretPreset: event.target.value });
   });
   $('#zoom-range', body).addEventListener('input', async (event) => {
     const factor = Number(event.target.value) / 100;
@@ -467,6 +673,18 @@ function renderSettingsPanel(body = $('#panel-body'), token = ++panelRenderToken
   $('#choose-download-path', body).addEventListener('click', async () => {
     const path = await stw.chooseDownloadPath();
     if (path && panelMode === 'settings' && token === panelRenderToken) renderSettingsPanel(body, token);
+  });
+  $('#choose-zapret-path', body).addEventListener('click', async () => {
+    const path = await stw.chooseZapretPath();
+    if (path) {
+      settings = { ...settings, zapretPath: path };
+      if (panelMode === 'settings' && token === panelRenderToken) renderSettingsPanel(body, token);
+      showToast('Путь к winws.exe сохранён.');
+    }
+  });
+  $('#zapret-restart', body).addEventListener('click', async () => {
+    await stw.restartZapret();
+    showToast(settings.zapretEnabled ? 'Команда перезапуска Zapret отправлена.' : 'Сначала включи Zapret.');
   });
   $('#clear-all-data', body).addEventListener('click', clearBrowserData);
   $('#reset-settings', body).addEventListener('click', async () => {
@@ -511,6 +729,7 @@ function toggleMenu(force) {
     $('#panel').hidden = true;
     $$('.panel-nav button').forEach((button) => button.classList.remove('active'));
     panelMode = null;
+    syncTabPosition();
   }
   syncViewLayout();
 }
@@ -525,12 +744,28 @@ $('#theme-btn').addEventListener('click', () => {
   switchTheme(keys[(keys.indexOf(settings.theme) + 1) % keys.length]);
 });
 $('#tabs-btn').addEventListener('click', () => togglePanel('tabs'));
+$('#pip-btn').addEventListener('click', togglePictureInPicture);
+$('#split-btn').addEventListener('click', toggleSplitView);
+$('#tab-edge-rail').addEventListener('mouseenter', () => {
+  if (settings.autoHideSideTabs && ['left', 'right'].includes(settings.tabPosition) && (panelMode !== 'tabs' || $('#panel').hidden)) openPanel('tabs');
+});
+$('#tab-edge-rail').addEventListener('click', () => openPanel('tabs'));
+$('#panel').addEventListener('mouseenter', () => clearTimeout(panelCloseTimer));
+$('#panel').addEventListener('mouseleave', () => {
+  if (panelMode === 'tabs' && settings.autoHideSideTabs && ['left', 'right'].includes(settings.tabPosition)) {
+    clearTimeout(panelCloseTimer);
+    panelCloseTimer = setTimeout(closePanel, 320);
+  }
+});
 $('#menu-btn').addEventListener('click', (event) => { event.stopPropagation(); toggleMenu(); });
 $('#panel-close').addEventListener('click', closePanel);
 $$('#panel-nav button').forEach((button) => button.addEventListener('click', () => openPanel(button.dataset.panel)));
 $('#win-min').addEventListener('click', () => stw.minimize());
 $('#win-max').addEventListener('click', () => stw.toggleMaximize());
 $('#win-close').addEventListener('click', () => stw.close());
+$('#topbar').addEventListener('dblclick', (event) => {
+  if (!event.target.closest('button, input, #address-wrap')) stw.toggleMaximize();
+});
 $('#menu').querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => {
   const action = button.dataset.action;
   toggleMenu(false);
@@ -551,10 +786,13 @@ function updateWindowState(maximized) {
 
 /* ── Keyboard shortcuts ──────────────────────────────────────────── */
 document.addEventListener('keydown', (event) => {
+  if (!$('#command-palette').hidden) return;
   const ctrl = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
-  const inInput = [address, $('#sp-search-input')].includes(document.activeElement) || document.activeElement?.tagName === 'SELECT';
-  if (ctrl && key === 't') { event.preventDefault(); stw.newTab(); }
+  const inInput = [address, $('#sp-search-input'), $('#command-input')].includes(document.activeElement) || document.activeElement?.tagName === 'SELECT';
+  if (ctrl && key === 'k') { event.preventDefault(); openCommandPalette(); }
+  else if (ctrl && event.shiftKey && key === 'p') { event.preventDefault(); togglePictureInPicture(); }
+  else if (ctrl && key === 't') { event.preventDefault(); stw.newTab(); }
   else if (ctrl && key === 'w') { event.preventDefault(); if (activeTabId) stw.closeTab(activeTabId); }
   else if (ctrl && key === 'l') { event.preventDefault(); address.focus(); address.select(); }
   else if (ctrl && key === 'r') { event.preventDefault(); stw.reload(); }
@@ -593,21 +831,33 @@ window.addEventListener('resize', syncViewLayout);
 stw.onTabsUpdated((data) => {
   tabs = data.tabs;
   activeTabId = data.activeTabId;
+  splitView = Boolean(data.splitView);
+  splitTabIds = data.splitTabIds || [];
   renderTabs();
+  if (!$('#command-palette').hidden) renderCommandResults();
 });
 stw.onDownloadsUpdated(updateDownloads);
 stw.onSettingsUpdated((data) => {
   const previous = settings;
   settings = data;
   applyTheme(data.theme);
-  const visibleSettingChanged = ['theme', 'searchEngine', 'downloadPath', 'askDownloadLocation', 'restoreSession', 'doNotTrack', 'reduceMotion']
+  const visibleSettingChanged = ['theme', 'searchEngine', 'downloadPath', 'askDownloadLocation', 'restoreSession', 'doNotTrack', 'reduceMotion', 'tabPosition', 'autoHideSideTabs', 'adBlockEnabled', 'zapretEnabled', 'zapretPreset', 'zapretPath']
     .some((key) => previous[key] !== data[key]);
+  syncTabPosition();
+  syncViewLayout();
+  if (!$('#command-palette').hidden) renderCommandResults();
   if (panelMode === 'settings' && visibleSettingChanged) renderPanel();
+});
+stw.onZapretStatus((data) => {
+  zapretStatus = data || zapretStatus;
+  const status = $('#zapret-status');
+  if (status) { status.dataset.state = zapretStatus.state || 'stopped'; status.textContent = zapretStatus.detail || 'Нет статуса.'; }
 });
 stw.onWindowState(updateWindowState);
 stw.onFocusAddress(() => { address.focus(); address.select(); });
 stw.onOpenPanel((mode) => openPanel(mode));
 stw.onOpenFind(() => openPanel('find'));
+stw.onOpenCommandPalette(openCommandPalette);
 stw.onToggleBookmark(toggleBookmark);
 stw.onFindResult((result) => {
   const counter = $('#find-count');
@@ -623,9 +873,12 @@ stw.onFindResult((result) => {
   renderHomeMenu();
   renderThemePips();
   await stw.setLayout(HEADER_HEIGHT);
+  zapretStatus = await stw.getZapretStatus();
   downloads = await stw.getDownloads();
   bookmarks = await stw.getBookmarks();
   renderQuickLinks();
   renderTabs();
+  syncTabPosition();
+  syncViewLayout();
   updateWindowState(await stw.isMaximized());
 })();

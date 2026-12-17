@@ -7,8 +7,28 @@ const {
 } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 
 app.setName('STW');
+// Electron's Chromium already ships with acceleration enabled by default. Keep
+// QUIC off for DPI/proxy compatibility and allow media autoplay after page load.
+app.commandLine.appendSwitch('disable-quic');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+if (process.platform === 'linux') {
+  // VA-API is Linux-only; do not force it on Windows/macOS where it is unsupported.
+  app.commandLine.appendSwitch('enable-features', 'VaapiVideoDecoder');
+}
+const CHROME_PLATFORM = process.platform === 'win32'
+  ? (process.arch === 'arm64' ? 'Windows NT 10.0; Win64; ARM64' : 'Windows NT 10.0; Win64; x64')
+  : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7'
+    : `X11; Linux ${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`;
+const CHROME_USER_AGENT = `Mozilla/5.0 (${CHROME_PLATFORM}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
+try {
+  const fallback = String(app.userAgentFallback || CHROME_USER_AGENT);
+  app.userAgentFallback = fallback.replace(/Electron\/\S+\s/g, '').replace(/Electron\/\S+$/g, '').trim();
+} catch (error) {
+  console.warn('[STW] Could not update the fallback User-Agent:', error.message);
+}
 
 const SEARCH_ENGINES = {
   yandex: 'https://yandex.ru/search/?text=',
@@ -25,7 +45,15 @@ const DEFAULT_SETTINGS = Object.freeze({
   doNotTrack: true,
   reduceMotion: false,
   zoomFactor: 1,
+  tabPosition: 'right',
+  autoHideSideTabs: true,
+  adBlockEnabled: true,
+  zapretEnabled: false,
+  zapretPreset: 'youtube',
+  zapretPath: '',
 });
+const TAB_POSITIONS = new Set(['top', 'bottom', 'left', 'right']);
+const ZAPRET_PRESETS = new Set(['youtube', 'discord', 'all']);
 const THEMES = new Set(['p3', 'p4', 'p5']);
 const HISTORY_CAP = 5000;
 const SESSION_TAB_CAP = 30;
@@ -63,6 +91,12 @@ function normalizeSettings(raw) {
     doNotTrack: input.doNotTrack !== false,
     reduceMotion: Boolean(input.reduceMotion),
     zoomFactor: clamp(input.zoomFactor ?? 1, 0.5, 2),
+    tabPosition: TAB_POSITIONS.has(input.tabPosition) ? input.tabPosition : DEFAULT_SETTINGS.tabPosition,
+    autoHideSideTabs: input.autoHideSideTabs !== false,
+    adBlockEnabled: input.adBlockEnabled !== false,
+    zapretEnabled: Boolean(input.zapretEnabled),
+    zapretPreset: ZAPRET_PRESETS.has(input.zapretPreset) ? input.zapretPreset : DEFAULT_SETTINGS.zapretPreset,
+    zapretPath: typeof input.zapretPath === 'string' ? input.zapretPath : '',
   };
 }
 
@@ -115,8 +149,12 @@ let win = null;
 let browserSession = null;
 let headerHeight = HEADER_HEIGHT;
 let sidePanelWidth = 0;
+let sidePanelPosition = 'right';
+let viewsVisible = true;
 let activeTabId = null;
 let nextTabId = 1;
+let splitViewEnabled = false;
+let splitTabIds = [];
 const tabs = [];
 const downloadItems = new Map();
 
@@ -129,6 +167,8 @@ function serializeTabs() {
       isNewTab: tab.isNewTab, hasError: Boolean(tab.failedURL),
     })),
     activeTabId,
+    splitView: splitViewEnabled,
+    splitTabIds: [...splitTabIds],
   };
 }
 function sendTabs() {
@@ -137,16 +177,30 @@ function sendTabs() {
 function layoutViews() {
   if (!win || win.isDestroyed()) return;
   const { width, height } = win.getContentBounds();
-  const tab = activeTab();
-  if (tab?.view) {
-    const contentWidth = Math.max(0, width - sidePanelWidth);
-    tab.view.setBounds({
-      x: 0,
-      y: headerHeight,
-      width: contentWidth,
-      height: Math.max(0, height - headerHeight),
-    });
+  const insetLeft = sidePanelPosition === 'left' ? sidePanelWidth : 0;
+  const insetRight = sidePanelPosition === 'right' ? sidePanelWidth : 0;
+  const insetTop = sidePanelPosition === 'top' ? sidePanelWidth : 0;
+  const insetBottom = sidePanelPosition === 'bottom' ? sidePanelWidth : 0;
+  const contentX = insetLeft;
+  const contentY = headerHeight + insetTop;
+  const contentWidth = Math.max(0, width - insetLeft - insetRight);
+  const contentHeight = Math.max(0, height - headerHeight - insetTop - insetBottom);
+  const visibleTabs = splitViewEnabled
+    ? splitTabIds.map((id) => tabs.find((entry) => entry.id === id)).filter((entry) => entry?.view)
+    : [activeTab()].filter((entry) => entry?.view);
+  tabs.forEach((entry) => { if (entry.view) entry.view.setVisible(viewsVisible && visibleTabs.includes(entry)); });
+  if (!viewsVisible) return;
+  if (splitViewEnabled && visibleTabs.length === 2) {
+    const gutter = 5;
+    const paneWidth = Math.max(0, Math.floor((contentWidth - gutter) / 2));
+    visibleTabs[0].view.setBounds({ x: contentX, y: contentY, width: paneWidth, height: contentHeight });
+    visibleTabs[1].view.setBounds({ x: contentX + paneWidth + gutter, y: contentY, width: Math.max(0, contentWidth - paneWidth - gutter), height: contentHeight });
+    return;
   }
+  splitViewEnabled = false;
+  splitTabIds = [];
+  const tab = visibleTabs[0] || activeTab();
+  if (tab?.view) tab.view.setBounds({ x: contentX, y: contentY, width: contentWidth, height: contentHeight });
 }
 function persistSession() {
   const urls = settings.restoreSession
@@ -197,10 +251,10 @@ function errorPageHTML(url, code, description) {
   const safeDescription = escapeHTML(description || 'Не удалось установить соединение');
   const theme = settings.theme;
   const palette = theme === 'p4'
-    ? { bg: '#fff0a0', fg: '#181304', accent: '#111111', secondary: '#edc900' }
+    ? { bg: '#1a1a1a', fg: '#ffffff', accent: '#ffd400', secondary: '#383838' }
     : theme === 'p5'
-      ? { bg: '#160708', fg: '#ffffff', accent: '#e60012', secondary: '#f4f4f4' }
-      : { bg: '#06152b', fg: '#ecf7ff', accent: '#32ccff', secondary: '#153565' };
+      ? { bg: '#0d0d0d', fg: '#ffffff', accent: '#e60012', secondary: '#363636' }
+      : { bg: '#061a40', fg: '#ffffff', accent: '#00e5ff', secondary: '#0077ff' };
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>STW — ошибка соединения</title><style>
   *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:28px;background:${palette.bg};color:${palette.fg};font:16px/1.6 'Segoe UI',Arial,sans-serif}
@@ -208,7 +262,7 @@ function errorPageHTML(url, code, description) {
   .logo{font-size:13px;letter-spacing:.35em;color:${palette.accent};font-weight:800}h1{font-size:clamp(28px,5vw,42px);line-height:1.05;margin:22px 0 14px;letter-spacing:.02em}
   p{color:inherit;opacity:.82}code{display:block;overflow-wrap:anywhere;color:${palette.accent};font-size:13px;padding:12px;background:#0002;margin:16px 0}
   .url{font-size:13px;overflow-wrap:anywhere;opacity:.72}.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:26px}
-  a{display:inline-block;padding:11px 18px;background:${palette.accent};color:${theme === 'p3' ? '#03101f' : '#fff'};font-weight:800;text-decoration:none;letter-spacing:.06em}
+  a{display:inline-block;padding:11px 18px;background:${palette.accent};color:${theme === 'p5' ? '#fff' : '#061a40'};font-weight:800;text-decoration:none;letter-spacing:.06em}
   .hint{font-size:13px;opacity:.62;margin-top:26px} </style></head>
   <body><main><div class="logo">STW / CONNECTION LOG</div><h1>Не удалось открыть страницу</h1>
   <p>${escapeHTML(errorAdvice(`${code || ''} ${description || ''}`))}</p><p class="url">${safeURL}</p>
@@ -238,14 +292,112 @@ function showLoadError(tab, url, code, description) {
 }
 
 function applyBrowserUserAgent(webContents) {
-  // Some services reject Electron's default UA. Keep Chromium's real version,
-  // but do not advertise the app shell; TLS and web security stay enabled.
-  const current = app.userAgentFallback || webContents.getUserAgent();
-  const browserLike = String(current)
-    .replace(/\sElectron\/[^\s]+/gi, '')
-    .replace(/\sSTW\/[^\s]+/gi, '')
-    .trim();
-  if (browserLike) webContents.setUserAgent(browserLike, 'ru-RU,ru,en-US,en;q=0.9');
+  // Report the exact Chromium version shipped with this Electron build, without
+  // exposing Electron/STW tokens. Certificate checks and webSecurity stay on.
+  webContents.setUserAgent(CHROME_USER_AGENT, 'ru-RU,ru,en-US,en;q=0.9');
+}
+
+const YOUTUBE_MEDIA_RECOVERY_SCRIPT = `(() => {
+  if (window.__stwMediaRecoveryInstalled) return true;
+  window.__stwMediaRecoveryInstalled = true;
+  let recoveries = 0;
+  let lastRecoveryAt = 0;
+  let lastVideoId = '';
+  const videoId = () => {
+    try { return document.getElementById('movie_player')?.getVideoData?.()?.video_id || new URL(location.href).searchParams.get('v') || ''; }
+    catch { return ''; }
+  };
+  const recover = () => {
+    const player = document.getElementById('movie_player');
+    const video = document.querySelector('video.html5-main-video, video');
+    if (!player || !video) return;
+    const id = videoId();
+    const now = Date.now();
+    if (id !== lastVideoId) { lastVideoId = id; recoveries = 0; lastRecoveryAt = 0; }
+    if (!id || recoveries >= 2 || now - lastRecoveryAt < 30000) return;
+    const errorNode = document.querySelector('.ytp-error, .ytp-error-content-wrap, #error-screen');
+    const errorText = (errorNode?.innerText || '').trim();
+    const videoError = video.error && [2, 3, 4].includes(video.error.code);
+    if (!videoError && !/обновите\s+страницу|неизвестн(?:ая|ую)\s+ошибка|an error occurred|something went wrong|playback error|player-error/i.test(errorText)) return;
+    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const wasPlaying = !video.paused && !video.ended;
+    const volume = video.volume;
+    const muted = video.muted;
+    const playbackRate = video.playbackRate;
+    recoveries += 1;
+    lastRecoveryAt = now;
+    try {
+      // Recreate only the player stream, preserving the current page and playhead.
+      if (typeof player.loadVideoById === 'function') {
+        player.loadVideoById({ videoId: id, startSeconds: currentTime });
+        window.setTimeout(() => {
+          try {
+            const currentPlayer = document.getElementById('movie_player');
+            const currentVideo = document.querySelector('video.html5-main-video, video');
+            if (typeof currentPlayer?.seekTo === 'function') currentPlayer.seekTo(currentTime, true);
+            if (currentVideo) {
+              currentVideo.volume = volume;
+              currentVideo.muted = muted;
+              currentVideo.playbackRate = playbackRate;
+              if (wasPlaying) currentVideo.play().catch(() => {});
+            }
+          } catch (_) {}
+        }, 1100);
+      } else if (videoError && typeof video.load === 'function') {
+        video.load();
+        video.addEventListener('loadedmetadata', () => {
+          try {
+            video.currentTime = currentTime;
+            video.volume = volume;
+            video.muted = muted;
+            video.playbackRate = playbackRate;
+            if (wasPlaying) video.play().catch(() => {});
+          } catch (_) {}
+        }, { once: true });
+      } else if (typeof player.seekTo === 'function') {
+        player.seekTo(currentTime, true);
+        if (wasPlaying) window.setTimeout(() => player.playVideo?.(), 600);
+      }
+    } catch (_) {}
+  };
+  document.addEventListener('error', (event) => {
+    if (event.target instanceof HTMLVideoElement) window.setTimeout(recover, 900);
+  }, true);
+  let observerQueued = false;
+  const observer = new MutationObserver(() => {
+    if (observerQueued || !document.querySelector('.ytp-error, .ytp-error-content-wrap, #error-screen')) return;
+    observerQueued = true;
+    window.setTimeout(() => { recover(); observerQueued = false; }, 1200);
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  window.addEventListener('yt-navigate-finish', () => { recoveries = 0; lastVideoId = videoId(); });
+  return true;
+})()`;
+
+function installYouTubeMediaRecovery(webContents) {
+  try {
+    const url = new URL(webContents.getURL());
+    if (!['youtube.com', 'www.youtube.com', 'm.youtube.com', 'www.youtube-nocookie.com', 'youtube-nocookie.com'].includes(url.hostname)) return;
+    webContents.executeJavaScript(YOUTUBE_MEDIA_RECOVERY_SCRIPT, false).catch((error) => {
+      console.debug('[STW] YouTube player recovery injection skipped:', error.message);
+    });
+  } catch { /* not a page with a parseable HTTP URL */ }
+}
+
+async function requestPictureInPicture(webContents) {
+  if (!webContents || webContents.isDestroyed()) return false;
+  try {
+    return Boolean(await webContents.executeJavaScript(`(async () => {
+      const video = [...document.querySelectorAll('video')].find((item) => item.readyState > 0) || document.querySelector('video');
+      if (!video || !document.pictureInPictureEnabled) return false;
+      if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return true; }
+      await video.requestPictureInPicture();
+      return true;
+    })()`, true));
+  } catch (error) {
+    console.warn('[STW] Picture-in-Picture was unavailable:', error.message);
+    return false;
+  }
 }
 
 function attachShortcuts(webContents) {
@@ -263,6 +415,8 @@ function attachShortcuts(webContents) {
     else if (ctrl && key === 'd') act(() => win?.webContents.send('toggle-bookmark'));
     else if (ctrl && key === ',') act(() => win?.webContents.send('open-panel', 'settings'));
     else if (ctrl && key === 'f') act(() => win?.webContents.send('open-find'));
+    else if (ctrl && key === 'k') act(() => win?.webContents.send('open-command-palette'));
+    else if (ctrl && input.shift && key === 'p') act(() => requestPictureInPicture(webContents));
     else if (input.alt && key === 'arrowleft') act(() => webContents.goBack());
     else if (input.alt && key === 'arrowright') act(() => webContents.goForward());
     else if (ctrl && key === 'tab') act(() => cycleTab(input.shift ? -1 : 1));
@@ -288,6 +442,10 @@ function showContextMenu(params, webContents) {
     add({ label: 'Открыть изображение в новой вкладке', click: () => createTab(params.srcURL) });
     add({ type: 'separator' });
   }
+  if (params.mediaType === 'video') {
+    add({ label: 'Переключить Picture-in-Picture', click: () => requestPictureInPicture(webContents) });
+    add({ type: 'separator' });
+  }
   add({ label: 'Назад', enabled: webContents.canGoBack(), click: () => webContents.goBack() });
   add({ label: 'Вперёд', enabled: webContents.canGoForward(), click: () => webContents.goForward() });
   add({ label: 'Обновить', click: () => webContents.reload() });
@@ -310,9 +468,10 @@ function showContextMenu(params, webContents) {
 function attachView(tab, url) {
   const view = new WebContentsView({
     webPreferences: {
-      session: browserSession,
+      partition: 'persist:main',
       contextIsolation: true,
       nodeIntegration: false,
+      webSecurity: true,
       sandbox: true,
       backgroundThrottling: true,
     },
@@ -356,13 +515,14 @@ function attachView(tab, url) {
     sendTabs();
   };
   webContents.on('did-navigate', onNavigation);
-  webContents.on('did-navigate-in-page', onNavigation);
+  webContents.on('did-navigate-in-page', (event, targetURL) => { onNavigation(event, targetURL); installYouTubeMediaRecovery(webContents); });
   webContents.on('page-title-updated', (_event, title) => {
     if (tab.showingErrorPage || !isHTTPURL(webContents.getURL())) return;
     tab.title = title || tab.url;
     recordHistory(tab.url, title, false);
     sendTabs();
   });
+  webContents.on('dom-ready', () => installYouTubeMediaRecovery(webContents));
   webContents.on('page-favicon-updated', (_event, favicons) => {
     const icon = favicons?.[0];
     if (typeof icon === 'string' && /^(https?:|data:image\/)/i.test(icon)) {
@@ -444,14 +604,50 @@ function activateTab(id) {
   const tab = tabs.find((entry) => entry.id === Number(id));
   if (!tab) return;
   activeTabId = tab.id;
-  tabs.forEach((entry) => { if (entry.view) entry.view.setVisible(entry.id === tab.id); });
+  if (splitViewEnabled && !splitTabIds.includes(tab.id)) {
+    const companion = splitTabIds.find((splitId) => splitId !== tab.id && tabs.some((entry) => entry.id === splitId && entry.view));
+    if (companion) splitTabIds = [tab.id, companion];
+    else { splitViewEnabled = false; splitTabIds = []; }
+  }
   layoutViews();
   sendTabs();
+}
+function toggleSplitView() {
+  if (splitViewEnabled) {
+    splitViewEnabled = false;
+    splitTabIds = [];
+    layoutViews();
+    sendTabs();
+    return { ok: true, enabled: false };
+  }
+  const current = activeTab();
+  const other = tabs.find((entry) => entry.id !== current?.id && entry.view && !entry.view.webContents.isDestroyed());
+  if (!current?.view || !other) return { ok: false, enabled: false, reason: 'Открой две обычные страницы, чтобы включить Split View.' };
+  splitViewEnabled = true;
+  splitTabIds = [current.id, other.id];
+  layoutViews();
+  sendTabs();
+  return { ok: true, enabled: true };
+}
+function reorderTabs(sourceId, targetId) {
+  const from = tabs.findIndex((entry) => entry.id === Number(sourceId));
+  const to = tabs.findIndex((entry) => entry.id === Number(targetId));
+  if (from < 0 || to < 0 || from === to) return false;
+  const [moved] = tabs.splice(from, 1);
+  const insertAt = tabs.findIndex((entry) => entry.id === Number(targetId));
+  tabs.splice(insertAt < 0 ? Math.min(to, tabs.length) : insertAt, 0, moved);
+  sendTabs();
+  persistSession();
+  return true;
 }
 function closeTab(id) {
   const index = tabs.findIndex((tab) => tab.id === Number(id));
   if (index < 0) return;
   const [tab] = tabs.splice(index, 1);
+  if (splitTabIds.includes(tab.id)) {
+    splitViewEnabled = false;
+    splitTabIds = [];
+  }
   if (tab.view) {
     if (win && !win.isDestroyed()) win.contentView.removeChildView(tab.view);
     if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
@@ -465,6 +661,7 @@ function closeTab(id) {
     }
   }
   persistSession();
+  layoutViews();
   sendTabs();
 }
 function cycleTab(direction) {
@@ -554,6 +751,240 @@ function installDownloadHandler() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Request filtering and local Zapret process management               */
+/* ------------------------------------------------------------------ */
+const TRACKER_HOSTS = [
+  'doubleclick.net', 'googlesyndication.com', 'googleadservices.com',
+  'adservice.google.com', 'adnxs.com', 'taboola.com', 'outbrain.com',
+  'hotjar.com', 'clarity.ms', 'scorecardresearch.com', 'analytics.tiktok.com',
+  'pixel.facebook.com', 'ads-twitter.com', 'adroll.com',
+];
+function hostMatches(host, domain) { return host === domain || host.endsWith(`.${domain}`); }
+function isTrackerRequest(value) {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return TRACKER_HOSTS.some((domain) => hostMatches(host, domain));
+  } catch { return false; }
+}
+function installRequestBlocker() {
+  browserSession.webRequest.onBeforeRequest(
+    { urls: ['http://*/*', 'https://*/*'] },
+    (details, callback) => callback({ cancel: Boolean(settings.adBlockEnabled && isTrackerRequest(details.url)) }),
+  );
+}
+
+let zapretChild = null;
+let zapretSignature = '';
+let zapretStatus = {
+  state: process.platform === 'win32' ? 'stopped' : 'unsupported',
+  detail: process.platform === 'win32' ? 'Запуск не выполнялся.' : 'Встроенное управление доступно только в Windows.',
+};
+let zapretPollTimer = null;
+let zapretQueue = Promise.resolve();
+let zapretStopRequested = false;
+let quitAfterZapretStop = false;
+const zapretStopFile = path.join(userDataDir, 'zapret-stop.flag');
+const zapretPidFile = path.join(userDataDir, 'zapret-process.state');
+function sendZapretStatus() {
+  if (win && !win.isDestroyed()) win.webContents.send('zapret-status', { ...zapretStatus, enabled: settings.zapretEnabled });
+}
+function setZapretStatus(state, detail) {
+  if (zapretStatus.state === state && zapretStatus.detail === detail) return;
+  zapretStatus = { state, detail };
+  sendZapretStatus();
+}
+function psLiteral(value) { return `'${String(value).replace(/'/g, "''")}'`; }
+function buildZapretArguments(preset) {
+  const hosts = {
+    youtube: ['youtube.com', 'youtu.be', 'googlevideo.com', 'youtubei.googleapis.com', 'ytimg.com', 'gvt1.com'],
+    discord: ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media'],
+    all: [],
+  }[preset];
+  let hostlistArgument = null;
+  if (hosts.length) {
+    const hostlistPath = path.join(userDataDir, `zapret-${preset}-hosts.txt`);
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.writeFileSync(hostlistPath, `${hosts.join('\n')}\n`, 'utf8');
+    hostlistArgument = `--hostlist="${hostlistPath}"`;
+  }
+  const args = ['--wf-tcp=80,443'];
+  const addTargetRule = (port, mode) => {
+    args.push(`--filter-tcp=${port}`);
+    if (hostlistArgument) args.push(hostlistArgument);
+    args.push(`--dpi-desync=${mode}`, '--dpi-desync-repeats=6');
+  };
+  addTargetRule(80, 'fake,multisplit');
+  args.push('--new');
+  addTargetRule(443, 'fake,multisplit');
+  if (preset === 'discord' || preset === 'all') {
+    args.push('--wf-udp=50000-50100', '--new', '--filter-udp=50000-50100');
+    if (hostlistArgument) args.push(hostlistArgument);
+    args.push('--dpi-desync=fake');
+  }
+  return args;
+}
+function controllerScriptForZapret(executable, preset) {
+  const args = buildZapretArguments(preset);
+  const workDir = path.dirname(executable);
+  const parentPid = process.pid;
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$exe = ${psLiteral(executable)}`,
+    `$working = ${psLiteral(workDir)}`,
+    `$stopFile = ${psLiteral(zapretStopFile)}`,
+    `$stateFile = ${psLiteral(zapretPidFile)}`,
+    `$parentPid = ${parentPid}`,
+    `$arguments = @(${args.map(psLiteral).join(',')})`,
+    'try {',
+    '  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()',
+    '  $principal = New-Object Security.Principal.WindowsPrincipal($identity)',
+    "  if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'PowerShell controller has no administrator token.' }",
+    '  $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $working -WindowStyle Hidden -PassThru',
+    '  [System.IO.File]::WriteAllText($stateFile, [string]$process.Id)',
+    '  while ($true) {',
+    '    $process.Refresh()',
+    '    if ($process.HasExited) { break }',
+    '    if (Test-Path $stopFile) { break }',
+    '    if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }',
+    '    Start-Sleep -Milliseconds 500',
+    '  }',
+    '  $process.Refresh()',
+    '  if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }',
+    '  exit 0',
+    '} catch {',
+    '  [System.IO.File]::WriteAllText($stateFile, ("ERROR: " + $_.Exception.Message))',
+    '  exit 1',
+    '} finally {',
+    '  Remove-Item -LiteralPath $stopFile -Force -ErrorAction SilentlyContinue',
+    '}',
+  ].join('\n');
+}
+function stopZapret() {
+  const child = zapretChild;
+  if (!child) {
+    if (!settings.zapretEnabled) setZapretStatus(process.platform === 'win32' ? 'stopped' : 'unsupported', process.platform === 'win32' ? 'Zapret выключен.' : 'Встроенное управление доступно только в Windows.');
+    return Promise.resolve(true);
+  }
+  zapretStopRequested = true;
+  setZapretStatus('stopping', 'Останавливаем winws.exe…');
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.writeFileSync(zapretStopFile, 'stop', 'utf8');
+  } catch (error) {
+    console.warn('[STW] Could not signal Zapret controller:', error.message);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => {
+      if (zapretChild === child) setZapretStatus('stopping', 'Контроллер получил команду остановки; ждём завершения WinDivert…');
+      finish(false);
+    }, 6000);
+    timer.unref?.();
+    child.once('close', () => finish(true));
+  });
+}
+function startZapret() {
+  if (process.platform !== 'win32') {
+    setZapretStatus('unsupported', 'Встроенное управление Zapret доступно только в Windows.');
+    return Promise.resolve(false);
+  }
+  const executable = settings.zapretPath;
+  if (!executable || !path.isAbsolute(executable) || !fs.existsSync(executable) || path.basename(executable).toLowerCase() !== 'winws.exe') {
+    setZapretStatus('error', 'Укажи существующий winws.exe из установленного тобой дистрибутива Zapret.');
+    return Promise.resolve(false);
+  }
+  const signature = `${executable}\n${settings.zapretPreset}`;
+  if (zapretChild && signature === zapretSignature) return Promise.resolve(true);
+  zapretStopRequested = false;
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.rmSync(zapretStopFile, { force: true });
+    fs.rmSync(zapretPidFile, { force: true });
+    const elevatedScript = controllerScriptForZapret(executable, settings.zapretPreset);
+    const encodedScript = Buffer.from(elevatedScript, 'utf16le').toString('base64');
+    const bootstrap = `$encoded = '${encodedScript}'; $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $encoded) -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit $child.ExitCode`;
+    setZapretStatus('starting', 'Ожидаем подтверждение UAC и запуск драйвера…');
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', bootstrap], {
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    zapretChild = child;
+    zapretSignature = signature;
+    let stderr = '';
+    child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-1200); });
+    child.on('error', (error) => {
+      if (zapretChild === child) {
+        zapretChild = null;
+        zapretSignature = '';
+        clearInterval(zapretPollTimer);
+        setZapretStatus('error', `Не удалось запустить PowerShell: ${error.message}`);
+      }
+    });
+    child.on('close', (code) => {
+      if (zapretChild !== child) return;
+      zapretChild = null;
+      zapretSignature = '';
+      clearInterval(zapretPollTimer);
+      let stateText = '';
+      try { stateText = fs.readFileSync(zapretPidFile, 'utf8').trim(); } catch { /* no status file */ }
+      if (settings.zapretEnabled && !quitAfterZapretStop && !zapretStopRequested) {
+        const detail = stateText.startsWith('ERROR:') ? stateText.slice(6).trim()
+          : stderr.trim() || `PowerShell завершился (код ${code ?? 'неизвестен'}). Проверь подтверждение UAC и WinDivert.`;
+        setZapretStatus('error', detail);
+      } else if (process.platform === 'win32') {
+        setZapretStatus('stopped', 'Zapret выключен; winws.exe остановлен.');
+      }
+      try { fs.rmSync(zapretPidFile, { force: true }); } catch { /* best effort */ }
+    });
+    zapretPollTimer = setInterval(() => {
+      if (zapretChild !== child) { clearInterval(zapretPollTimer); return; }
+      let stateText = '';
+      try { stateText = fs.readFileSync(zapretPidFile, 'utf8').trim(); } catch { /* controller not ready yet */ }
+      if (/^\d+$/.test(stateText)) setZapretStatus('running', `winws.exe работает · PID ${stateText} · ${settings.zapretPreset.toUpperCase()}`);
+      else if (stateText.startsWith('ERROR:')) setZapretStatus('error', stateText.slice(6).trim());
+    }, 500);
+    zapretPollTimer.unref?.();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(true), 750);
+      timer.unref?.();
+      child.once('close', () => { clearTimeout(timer); resolve(false); });
+    });
+  } catch (error) {
+    setZapretStatus('error', error.message);
+    return Promise.resolve(false);
+  }
+}
+function queueZapretRestart(force = false) {
+  zapretQueue = zapretQueue.then(async () => {
+    if (quitAfterZapretStop) { await stopZapret(); return false; }
+    if (!settings.zapretEnabled) {
+      await stopZapret();
+      return false;
+    }
+    const signature = `${settings.zapretPath}\n${settings.zapretPreset}`;
+    if (!force && zapretChild && signature === zapretSignature) return true;
+    if (zapretChild) {
+      const stopped = await stopZapret();
+      if (!stopped && zapretChild) {
+        setZapretStatus('error', 'Контроллер не подтвердил остановку. Не запускаю второй winws.exe.');
+        return false;
+      }
+    }
+    return startZapret();
+  }).catch((error) => {
+    setZapretStatus('error', error.message || 'Не удалось перезапустить Zapret.');
+    return false;
+  });
+  return zapretQueue;
+}
+
+/* ------------------------------------------------------------------ */
 /* IPC                                                                 */
 /* ------------------------------------------------------------------ */
 ipcMain.handle('window:minimize', () => win?.minimize());
@@ -568,19 +999,21 @@ ipcMain.handle('layout:set', (_event, height) => {
   headerHeight = clamp(height, 40, 150);
   layoutViews();
 });
-ipcMain.handle('view:set-layout', (_event, visible, panelWidth) => {
+ipcMain.handle('view:set-layout', (_event, visible, panelExtent, position) => {
   const bounds = win?.getContentBounds();
-  sidePanelWidth = bounds && visible !== false
-    ? clamp(panelWidth, 0, Math.max(0, bounds.width - 320))
-    : 0;
-  const tab = activeTab();
-  if (tab?.view) tab.view.setVisible(visible !== false);
+  viewsVisible = visible !== false;
+  sidePanelPosition = ['left', 'right', 'top', 'bottom'].includes(position) ? position : 'right';
+  const maximum = bounds ? (sidePanelPosition === 'top' || sidePanelPosition === 'bottom' ? Math.max(0, bounds.height - headerHeight - 160) : Math.max(0, bounds.width - 320)) : 0;
+  sidePanelWidth = bounds && viewsVisible ? clamp(panelExtent, 0, maximum) : 0;
   layoutViews();
 });
 
 ipcMain.handle('tab:new', (_event, url) => createTab(url || null));
 ipcMain.handle('tab:close', (_event, id) => closeTab(id));
 ipcMain.handle('tab:activate', (_event, id) => activateTab(id));
+ipcMain.handle('tab:reorder', (_event, sourceId, targetId) => reorderTabs(sourceId, targetId));
+ipcMain.handle('view:toggle-split', () => toggleSplitView());
+ipcMain.handle('media:picture-in-picture', () => requestPictureInPicture(activeTab()?.view?.webContents));
 ipcMain.handle('tab:close-others', (_event, id) => {
   const keep = tabs.find((tab) => tab.id === Number(id));
   if (!keep) return;
@@ -662,18 +1095,24 @@ ipcMain.handle('bookmarks:remove', (_event, url) => {
 ipcMain.handle('settings:get', () => settings);
 ipcMain.handle('settings:set', (_event, partial) => {
   if (!partial || typeof partial !== 'object') return settings;
+  const zapretBefore = `${settings.zapretEnabled}|${settings.zapretPreset}|${settings.zapretPath}`;
   if (THEMES.has(partial.theme)) settings.theme = partial.theme;
   if (Object.hasOwn(SEARCH_ENGINES, partial.searchEngine)) settings.searchEngine = partial.searchEngine;
-  for (const key of ['askDownloadLocation', 'restoreSession', 'doNotTrack', 'reduceMotion']) {
+  for (const key of ['askDownloadLocation', 'restoreSession', 'doNotTrack', 'reduceMotion', 'autoHideSideTabs', 'adBlockEnabled', 'zapretEnabled']) {
     if (typeof partial[key] === 'boolean') settings[key] = partial[key];
   }
+  if (TAB_POSITIONS.has(partial.tabPosition)) settings.tabPosition = partial.tabPosition;
+  if (ZAPRET_PRESETS.has(partial.zapretPreset)) settings.zapretPreset = partial.zapretPreset;
   if (Object.hasOwn(partial, 'zoomFactor')) settings.zoomFactor = clamp(partial.zoomFactor, 0.5, 2);
   if (Object.hasOwn(partial, 'downloadPath') && typeof partial.downloadPath === 'string') settings.downloadPath = partial.downloadPath;
+  if (Object.hasOwn(partial, 'zapretPath') && typeof partial.zapretPath === 'string') settings.zapretPath = partial.zapretPath;
   tabs.forEach((tab) => {
     if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.setZoomFactor(settings.zoomFactor);
   });
   sendSettings();
   persistSession();
+  const zapretAfter = `${settings.zapretEnabled}|${settings.zapretPreset}|${settings.zapretPath}`;
+  if (zapretBefore !== zapretAfter) queueZapretRestart();
   return settings;
 });
 ipcMain.handle('settings:choose-download-path', async () => {
@@ -688,6 +1127,23 @@ ipcMain.handle('settings:choose-download-path', async () => {
   }
   return settings.downloadPath;
 });
+ipcMain.handle('settings:choose-zapret-path', async () => {
+  if (process.platform !== 'win32') return settings.zapretPath;
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Выбери winws.exe из установленного Zapret',
+    defaultPath: settings.zapretPath || app.getPath('downloads'),
+    properties: ['openFile'],
+    filters: [{ name: 'Zapret winws.exe', extensions: ['exe'] }, { name: 'Все файлы', extensions: ['*'] }],
+  });
+  if (!result.canceled && result.filePaths[0]) {
+    settings.zapretPath = result.filePaths[0];
+    sendSettings();
+    if (settings.zapretEnabled) queueZapretRestart();
+  }
+  return settings.zapretPath;
+});
+ipcMain.handle('zapret:get-status', () => ({ ...zapretStatus, enabled: settings.zapretEnabled }));
+ipcMain.handle('zapret:restart', () => queueZapretRestart(true));
 ipcMain.handle('settings:reset', () => {
   settings = { ...DEFAULT_SETTINGS };
   sendSettings();
@@ -695,6 +1151,7 @@ ipcMain.handle('settings:reset', () => {
     if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.setZoomFactor(settings.zoomFactor);
   });
   persistSession();
+  queueZapretRestart();
   return settings;
 });
 ipcMain.handle('privacy:clear-data', async () => {
@@ -730,7 +1187,8 @@ function createWindow() {
     minWidth: 820,
     minHeight: 560,
     frame: false,
-    backgroundColor: '#07111f',
+    backgroundColor: '#061a40',
+    icon: path.join(__dirname, 'assets', 'stw-icon.png'),
     autoHideMenuBar: true,
     title: 'STW',
     webPreferences: {
@@ -747,6 +1205,7 @@ function createWindow() {
     sendDownloads();
     win.webContents.send('settings-updated', settings);
     win.webContents.send('window-state', win.isMaximized());
+    sendZapretStatus();
   });
   win.on('resize', layoutViews);
   win.on('maximize', () => { layoutViews(); win?.webContents.send('window-state', true); });
@@ -772,20 +1231,33 @@ function openStartupTabs() {
   activateTab(tabs[tabs.length - 1].id);
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   clearTimeout(historySaveTimer);
   clearTimeout(downloadsSaveTimer);
   saveJSON('history.json', historyMap);
   saveJSON('downloads.json', [...downloads.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 200));
   persistSession();
+  if (!quitAfterZapretStop) {
+    quitAfterZapretStop = true;
+    if (zapretChild) {
+      event.preventDefault();
+      stopZapret().finally(() => app.quit());
+    }
+  }
 });
 
 app.whenReady().then(() => {
-  browserSession = session.fromPartition('persist:stw');
+  try { session.defaultSession.setUserAgent(CHROME_USER_AGENT, 'ru-RU,ru,en-US,en;q=0.9'); } catch (error) {
+    console.warn('[STW] Could not set the default Chromium User-Agent:', error.message);
+  }
+  browserSession = session.fromPartition('persist:main');
+  browserSession.setUserAgent(CHROME_USER_AGENT, 'ru-RU,ru,en-US,en;q=0.9');
   installDownloadHandler();
   installPrivacyHeaders();
+  installRequestBlocker();
   createWindow();
   openStartupTabs();
+  if (settings.zapretEnabled) queueZapretRestart();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
