@@ -1,159 +1,310 @@
 'use strict';
-/**
- * STW Browser — main process
- * Chromium (Electron) shell with WebContentsView tabs,
- * persistent history / bookmarks / settings and a download manager.
- */
-const { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, MenuItem, clipboard } = require('electron');
-const path = require('path');
-const fs = require('fs');
+
+/** STW — Chromium browser shell. Remote sites live in isolated WebContentsViews. */
+const {
+  app, BrowserWindow, WebContentsView, ipcMain, session, shell,
+  Menu, MenuItem, clipboard, dialog,
+} = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+
+app.setName('STW');
 
 const SEARCH_ENGINES = {
+  yandex: 'https://yandex.ru/search/?text=',
   google: 'https://www.google.com/search?q=',
   duckduckgo: 'https://duckduckgo.com/?q=',
   bing: 'https://www.bing.com/search?q=',
-  yandex: 'https://yandex.ru/search/?text=',
 };
+const DEFAULT_SETTINGS = Object.freeze({
+  theme: 'p3',
+  searchEngine: 'yandex',
+  downloadPath: '',
+  askDownloadLocation: false,
+  restoreSession: false,
+  doNotTrack: true,
+  reduceMotion: false,
+  zoomFactor: 1,
+});
+const THEMES = new Set(['p3', 'p4', 'p5']);
 const HISTORY_CAP = 5000;
+const SESSION_TAB_CAP = 30;
+const HEADER_HEIGHT = 66;
 
-/* ------------------------------------------------------------------ */
-/* Persistent stores (JSON in userData)                                */
-/* ------------------------------------------------------------------ */
 const userDataDir = app.getPath('userData');
-
-function loadJSON(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(userDataDir, file), 'utf8'));
-  } catch {
-    return fallback;
-  }
+function loadJSON(filename, fallback) {
+  try { return JSON.parse(fs.readFileSync(path.join(userDataDir, filename), 'utf8')); }
+  catch { return fallback; }
 }
-function saveJSON(file, data) {
+function saveJSON(filename, value) {
   try {
     fs.mkdirSync(userDataDir, { recursive: true });
-    fs.writeFileSync(path.join(userDataDir, file), JSON.stringify(data));
-  } catch { /* best effort */ }
+    fs.writeFileSync(path.join(userDataDir, filename), JSON.stringify(value));
+  } catch (error) {
+    console.error(`[STW] Could not save ${filename}:`, error.message);
+  }
+}
+function clamp(value, min, max) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : min;
+}
+function isHTTPURL(value) {
+  try { return ['http:', 'https:'].includes(new URL(value).protocol); }
+  catch { return false; }
+}
+function normalizeSettings(raw) {
+  const input = raw && typeof raw === 'object' ? raw : {};
+  return {
+    theme: THEMES.has(input.theme) ? input.theme : DEFAULT_SETTINGS.theme,
+    searchEngine: Object.hasOwn(SEARCH_ENGINES, input.searchEngine) ? input.searchEngine : DEFAULT_SETTINGS.searchEngine,
+    downloadPath: typeof input.downloadPath === 'string' ? input.downloadPath : '',
+    askDownloadLocation: Boolean(input.askDownloadLocation),
+    restoreSession: Boolean(input.restoreSession),
+    doNotTrack: input.doNotTrack !== false,
+    reduceMotion: Boolean(input.reduceMotion),
+    zoomFactor: clamp(input.zoomFactor ?? 1, 0.5, 2),
+  };
 }
 
-const savedSettings = loadJSON('settings.json', {});
-let settings = {
-  theme: ['p3', 'p4', 'p5'].includes(savedSettings.theme) ? savedSettings.theme : 'p3',
-  searchEngine: Object.prototype.hasOwnProperty.call(SEARCH_ENGINES, savedSettings.searchEngine)
-    ? savedSettings.searchEngine
-    : 'google',
-};
+let settings = normalizeSettings(loadJSON('settings.json', {}));
 const savedBookmarks = loadJSON('bookmarks.json', []);
 let bookmarks = Array.isArray(savedBookmarks)
-  ? savedBookmarks.filter((item) => item && typeof item.url === 'string')
+  ? savedBookmarks.filter((entry) => entry && isHTTPURL(entry.url))
   : [];
 const savedHistory = loadJSON('history.json', {});
 let historyMap = savedHistory && typeof savedHistory === 'object' && !Array.isArray(savedHistory)
-  ? Object.fromEntries(Object.entries(savedHistory).filter(([, item]) => item && typeof item.url === 'string'))
-  : {}; // url -> { url, title, time, visits }
+  ? Object.fromEntries(Object.entries(savedHistory).filter(([, entry]) => entry && isHTTPURL(entry.url)))
+  : {};
 
 let historySaveTimer = null;
+let downloadsSaveTimer = null;
 function persistHistory() {
   clearTimeout(historySaveTimer);
-  historySaveTimer = setTimeout(() => saveJSON('history.json', historyMap), 400);
+  historySaveTimer = setTimeout(() => saveJSON('history.json', historyMap), 250);
 }
 function recordHistory(url, title, countVisit = true) {
-  if (!/^https?:\/\//i.test(url)) return;
-  const now = Date.now();
-  const prev = historyMap[url];
+  if (!isHTTPURL(url)) return;
+  const previous = historyMap[url];
   historyMap[url] = {
     url,
-    title: title || (prev && prev.title) || url,
-    time: countVisit || !prev ? now : prev.time,
-    visits: (prev ? prev.visits : 0) + (countVisit || !prev ? 1 : 0),
+    title: title || previous?.title || url,
+    time: countVisit || !previous ? Date.now() : previous.time,
+    visits: (previous?.visits || 0) + (countVisit || !previous ? 1 : 0),
   };
   const keys = Object.keys(historyMap);
   if (keys.length > HISTORY_CAP) {
     keys.sort((a, b) => historyMap[a].time - historyMap[b].time);
-    for (let i = 0; i < keys.length - HISTORY_CAP; i++) delete historyMap[keys[i]];
+    keys.slice(0, keys.length - HISTORY_CAP).forEach((key) => delete historyMap[key]);
   }
   persistHistory();
 }
 function getHistory() {
   return Object.values(historyMap).sort((a, b) => b.time - a.time);
 }
-function searchHistory(q, limit = 8) {
-  q = String(q || '').toLowerCase();
-  if (!q) return getHistory().slice(0, limit);
+function searchHistory(query, limit = 8) {
+  const q = String(query || '').toLocaleLowerCase();
   return getHistory()
-    .filter((e) => String(e.url || '').toLowerCase().includes(q) || String(e.title || '').toLowerCase().includes(q))
+    .filter((entry) => !q || String(entry.url).toLocaleLowerCase().includes(q) || String(entry.title).toLocaleLowerCase().includes(q))
     .slice(0, limit);
 }
 
 /* ------------------------------------------------------------------ */
-/* Window + tabs                                                       */
+/* Window and native Chromium tabs                                     */
 /* ------------------------------------------------------------------ */
 let win = null;
-let headerHeight = 126; // titlebar + tabs + toolbar; updated by renderer via 'layout:set'
-const tabs = []; // { id, view|null, url, title, favicon, loading, canGoBack, canGoForward, isNewTab }
+let browserSession = null;
+let headerHeight = HEADER_HEIGHT;
+let sidePanelWidth = 0;
 let activeTabId = null;
 let nextTabId = 1;
+const tabs = [];
+const downloadItems = new Map();
 
-let browserSession = null; // initialized after Electron's ready event
-
+function activeTab() { return tabs.find((tab) => tab.id === activeTabId) || null; }
 function serializeTabs() {
   return {
-    tabs: tabs.map((t) => ({
-      id: t.id, url: t.url, title: t.title, favicon: t.favicon,
-      loading: t.loading, canGoBack: t.canGoBack, canGoForward: t.canGoForward, isNewTab: t.isNewTab,
+    tabs: tabs.map((tab) => ({
+      id: tab.id, url: tab.url, title: tab.title, favicon: tab.favicon,
+      loading: tab.loading, canGoBack: tab.canGoBack, canGoForward: tab.canGoForward,
+      isNewTab: tab.isNewTab, hasError: Boolean(tab.failedURL),
     })),
     activeTabId,
   };
 }
 function sendTabs() {
-  if (win) win.webContents.send('tabs-updated', serializeTabs());
+  if (win && !win.isDestroyed()) win.webContents.send('tabs-updated', serializeTabs());
 }
-function activeTab() {
-  return tabs.find((t) => t.id === activeTabId) || null;
-}
-
 function layoutViews() {
-  if (!win) return;
+  if (!win || win.isDestroyed()) return;
   const { width, height } = win.getContentBounds();
-  const t = activeTab();
-  if (t && t.view) {
-    t.view.setBounds({ x: 0, y: headerHeight, width, height: Math.max(0, height - headerHeight) });
+  const tab = activeTab();
+  if (tab?.view) {
+    const contentWidth = Math.max(0, width - sidePanelWidth);
+    tab.view.setBounds({
+      x: 0,
+      y: headerHeight,
+      width: contentWidth,
+      height: Math.max(0, height - headerHeight),
+    });
   }
+}
+function persistSession() {
+  const urls = settings.restoreSession
+    ? tabs.map((tab) => tab.failedURL || tab.url).filter(isHTTPURL).slice(-SESSION_TAB_CAP)
+    : [];
+  saveJSON('session-tabs.json', urls);
+}
+function sendSettings() {
+  saveJSON('settings.json', settings);
+  if (win && !win.isDestroyed()) win.webContents.send('settings-updated', settings);
 }
 
 function resolveInput(input) {
-  input = String(input || '').trim();
-  if (!input) return null;
-  if (/^stw:\/\/newtab$/i.test(input)) return null;
-  if (/^https?:\/\//i.test(input)) {
-    try { return new URL(input).href; } catch { return null; }
+  const value = String(input || '').trim();
+  if (!value) return null;
+  if (/^https?:\/\//i.test(value)) {
+    try { return new URL(value).href; } catch { return null; }
   }
-  const looksLikeHost = !/\s/.test(input) && (
-    /^(localhost|(?:[\w-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:[/?#]\S*)?$/i.test(input)
+  // Treat a domain, localhost, or an IP with an optional port/path as a URL.
+  const looksLikeHost = !/\s/.test(value) && (
+    /^(localhost|(?:[\w-]+\.)+[a-z\p{L}]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:[/?#]\S*)?$/iu.test(value)
   );
   if (looksLikeHost) {
-    try { return new URL('https://' + input).href; } catch { /* search instead */ }
+    try { return new URL(`https://${value}`).href; } catch { /* fall through to search */ }
   }
-  const engine = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.google;
-  return engine + encodeURIComponent(input);
+  const engine = SEARCH_ENGINES[settings.searchEngine] || SEARCH_ENGINES.yandex;
+  return engine + encodeURIComponent(value);
 }
 
 function escapeHTML(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character]);
+}
+function errorAdvice(code) {
+  const value = String(code || '').toUpperCase();
+  if (value.includes('NAME_NOT_RESOLVED')) return 'Проверь DNS или подключение к интернету: браузер не смог найти адрес сайта.';
+  if (value.includes('TIMED_OUT')) return 'Сайт не ответил вовремя. Проверь интернет, VPN или настройки системного прокси.';
+  if (value.includes('CONNECTION_REFUSED')) return 'Сайт отклонил соединение. Проверь адрес и попробуй открыть его позже.';
+  if (value.includes('CERT') || value.includes('SSL')) return 'Не удалось проверить TLS-сертификат. Проверь дату и время компьютера. STW не отключает проверку сертификатов.';
+  if (value.includes('INTERNET_DISCONNECTED')) return 'Устройство сообщает, что нет подключения к интернету.';
+  if (value.includes('BLOCKED_BY_CLIENT')) return 'Запрос заблокирован настройками сайта, антивирусом или сетевым фильтром.';
+  return 'Проверь подключение, системный прокси/VPN и адрес. Подробный код ошибки показан ниже.';
+}
+function errorPageHTML(url, code, description) {
+  const safeURL = escapeHTML(url);
+  const safeCode = escapeHTML(code || 'NETWORK_ERROR');
+  const safeDescription = escapeHTML(description || 'Не удалось установить соединение');
+  const theme = settings.theme;
+  const palette = theme === 'p4'
+    ? { bg: '#fff0a0', fg: '#181304', accent: '#111111', secondary: '#edc900' }
+    : theme === 'p5'
+      ? { bg: '#160708', fg: '#ffffff', accent: '#e60012', secondary: '#f4f4f4' }
+      : { bg: '#06152b', fg: '#ecf7ff', accent: '#32ccff', secondary: '#153565' };
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>STW — ошибка соединения</title><style>
+  *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:28px;background:${palette.bg};color:${palette.fg};font:16px/1.6 'Segoe UI',Arial,sans-serif}
+  main{width:min(650px,100%);padding:clamp(24px,5vw,52px);border:1px solid ${palette.secondary};background:linear-gradient(135deg,${palette.secondary}77,transparent 75%);box-shadow:0 24px 80px #0005}
+  .logo{font-size:13px;letter-spacing:.35em;color:${palette.accent};font-weight:800}h1{font-size:clamp(28px,5vw,42px);line-height:1.05;margin:22px 0 14px;letter-spacing:.02em}
+  p{color:inherit;opacity:.82}code{display:block;overflow-wrap:anywhere;color:${palette.accent};font-size:13px;padding:12px;background:#0002;margin:16px 0}
+  .url{font-size:13px;overflow-wrap:anywhere;opacity:.72}.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:26px}
+  a{display:inline-block;padding:11px 18px;background:${palette.accent};color:${theme === 'p3' ? '#03101f' : '#fff'};font-weight:800;text-decoration:none;letter-spacing:.06em}
+  .hint{font-size:13px;opacity:.62;margin-top:26px} </style></head>
+  <body><main><div class="logo">STW / CONNECTION LOG</div><h1>Не удалось открыть страницу</h1>
+  <p>${escapeHTML(errorAdvice(`${code || ''} ${description || ''}`))}</p><p class="url">${safeURL}</p>
+  <code>${safeCode}${description ? ` — ${safeDescription}` : ''}</code>
+  <div class="actions"><a href="${safeURL}">ПОВТОРИТЬ ПОПЫТКУ</a></div>
+  <p class="hint">Если не открывается ни один сайт — проверь подключение компьютера, системный прокси или VPN. Ошибки сертификата STW намеренно не обходит.</p>
+  </main></body></html>`;
 }
 
-function errorPageHTML(url, code, desc) {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>STW</title>
-<style>
-  body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#070d1a;color:#dbeeff;
-  font-family:'Segoe UI',system-ui,sans-serif;text-align:center}
-  .box{max-width:520px;padding:40px}
-  h1{font-size:28px;letter-spacing:.12em;color:#35c4ff;margin:0 0 12px}
-  p{color:#8fb8dd;line-height:1.6}
-  code{color:#ff8a8a;font-size:13px}
-</style></head><body><div class="box">
-<h1>STW</h1><p>Не удалось загрузить страницу</p>
-<p><code>${escapeHTML(url)}</code></p><p>${escapeHTML(desc)} (код ${escapeHTML(code)})</p>
-</div></body></html>`;
+function showLoadError(tab, url, code, description) {
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
+  if (tab.handlingErrorFor === url) return;
+  tab.handlingErrorFor = url;
+  tab.failedURL = url;
+  tab.url = url;
+  tab.title = 'Не удалось открыть страницу';
+  tab.loading = false;
+  tab.errorCode = String(code || 'NETWORK_ERROR');
+  tab.errorDescription = String(description || '');
+  tab.isNewTab = false;
+  tab.showingErrorPage = true;
+  sendTabs();
+  const html = errorPageHTML(url, tab.errorCode, tab.errorDescription);
+  tab.view.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch((error) => {
+    console.error('[STW] Could not show navigation error:', error.message);
+  });
+}
+
+function applyBrowserUserAgent(webContents) {
+  // Some services reject Electron's default UA. Keep Chromium's real version,
+  // but do not advertise the app shell; TLS and web security stay enabled.
+  const current = app.userAgentFallback || webContents.getUserAgent();
+  const browserLike = String(current)
+    .replace(/\sElectron\/[^\s]+/gi, '')
+    .replace(/\sSTW\/[^\s]+/gi, '')
+    .trim();
+  if (browserLike) webContents.setUserAgent(browserLike, 'ru-RU,ru,en-US,en;q=0.9');
+}
+
+function attachShortcuts(webContents) {
+  webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const ctrl = input.control || input.meta;
+    const key = String(input.key || '').toLowerCase();
+    const act = (callback) => { event.preventDefault(); callback(); };
+    if (ctrl && key === 't') act(() => createTab(null));
+    else if (ctrl && key === 'w') act(() => closeTab(activeTabId));
+    else if (ctrl && key === 'r') act(() => reloadActiveTab());
+    else if (ctrl && key === 'l') act(() => win?.webContents.send('focus-address'));
+    else if (ctrl && key === 'h') act(() => win?.webContents.send('open-panel', 'history'));
+    else if (ctrl && key === 'j') act(() => win?.webContents.send('open-panel', 'downloads'));
+    else if (ctrl && key === 'd') act(() => win?.webContents.send('toggle-bookmark'));
+    else if (ctrl && key === ',') act(() => win?.webContents.send('open-panel', 'settings'));
+    else if (ctrl && key === 'f') act(() => win?.webContents.send('open-find'));
+    else if (input.alt && key === 'arrowleft') act(() => webContents.goBack());
+    else if (input.alt && key === 'arrowright') act(() => webContents.goForward());
+    else if (ctrl && key === 'tab') act(() => cycleTab(input.shift ? -1 : 1));
+    else if (ctrl && key === '0') act(() => updateZoom(1));
+    else if (ctrl && (key === '+' || key === '=')) act(() => updateZoom(clamp(settings.zoomFactor + 0.1, 0.5, 2)));
+    else if (ctrl && key === '-') act(() => updateZoom(clamp(settings.zoomFactor - 0.1, 0.5, 2)));
+    else if (ctrl && /^[1-9]$/.test(key)) {
+      const tab = tabs[Number(key) - 1];
+      if (tab) act(() => activateTab(tab.id));
+    }
+  });
+}
+
+function showContextMenu(params, webContents) {
+  const menu = new Menu();
+  const add = (item) => menu.append(new MenuItem(item));
+  if (params.linkURL && isHTTPURL(params.linkURL)) {
+    add({ label: 'Открыть ссылку в новой вкладке', click: () => createTab(params.linkURL) });
+    add({ label: 'Копировать адрес ссылки', click: () => clipboard.writeText(params.linkURL) });
+    add({ type: 'separator' });
+  }
+  if (params.mediaType === 'image' && params.srcURL && isHTTPURL(params.srcURL)) {
+    add({ label: 'Открыть изображение в новой вкладке', click: () => createTab(params.srcURL) });
+    add({ type: 'separator' });
+  }
+  add({ label: 'Назад', enabled: webContents.canGoBack(), click: () => webContents.goBack() });
+  add({ label: 'Вперёд', enabled: webContents.canGoForward(), click: () => webContents.goForward() });
+  add({ label: 'Обновить', click: () => webContents.reload() });
+  add({ label: 'Найти на странице', accelerator: 'Ctrl+F', click: () => win?.webContents.send('open-find') });
+  add({ type: 'separator' });
+  if (params.isEditable) {
+    add({ label: 'Вырезать', role: 'cut' });
+    add({ label: 'Копировать', role: 'copy' });
+    add({ label: 'Вставить', role: 'paste' });
+    add({ label: 'Выбрать всё', role: 'selectAll' });
+  } else if (params.selectionText) {
+    add({ label: 'Копировать', role: 'copy' });
+    add({ label: 'Выбрать всё', role: 'selectAll' });
+  }
+  add({ type: 'separator' });
+  add({ label: 'Показать код элемента', click: () => webContents.openDevTools({ mode: 'detach' }) });
+  menu.popup({ window: win });
 }
 
 function attachView(tab, url) {
@@ -169,179 +320,170 @@ function attachView(tab, url) {
   tab.view = view;
   tab.isNewTab = false;
   tab.url = url;
-  const wc = view.webContents;
+  const webContents = view.webContents;
+  applyBrowserUserAgent(webContents);
+  webContents.setZoomFactor(settings.zoomFactor);
 
-  wc.on('did-start-loading', () => { tab.loading = true; sendTabs(); });
-  wc.on('did-stop-loading', () => {
-    tab.loading = false;
-    tab.canGoBack = wc.canGoBack();
-    tab.canGoForward = wc.canGoForward();
+  webContents.on('did-start-loading', () => {
+    tab.loading = true;
+    if (!tab.showingErrorPage) {
+      tab.failedURL = null;
+      tab.handlingErrorFor = null;
+    }
     sendTabs();
   });
-  const onNav = () => {
-    const currentUrl = wc.getURL();
-    if (!/^https?:\/\//i.test(currentUrl)) return;
-    tab.url = currentUrl;
-    tab.title = wc.getTitle() || tab.title;
-    tab.canGoBack = wc.canGoBack();
-    tab.canGoForward = wc.canGoForward();
+  webContents.on('did-stop-loading', () => {
+    tab.loading = false;
+    tab.canGoBack = webContents.canGoBack();
+    tab.canGoForward = webContents.canGoForward();
+    sendTabs();
+  });
+  const onNavigation = () => {
+    const currentURL = webContents.getURL();
+    if (!isHTTPURL(currentURL)) return;
+    if (tab.url !== currentURL) tab.favicon = '';
+    tab.url = currentURL;
+    tab.title = webContents.getTitle() || currentURL;
+    tab.canGoBack = webContents.canGoBack();
+    tab.canGoForward = webContents.canGoForward();
+    tab.failedURL = null;
+    tab.errorCode = null;
+    tab.errorDescription = null;
+    tab.handlingErrorFor = null;
+    tab.showingErrorPage = false;
     recordHistory(tab.url, tab.title);
+    persistSession();
     sendTabs();
   };
-  wc.on('did-navigate', onNav);
-  wc.on('did-navigate-in-page', onNav);
-  wc.on('page-title-updated', (_e, title) => {
-    if (!/^https?:\/\//i.test(wc.getURL())) return;
-    tab.title = title;
+  webContents.on('did-navigate', onNavigation);
+  webContents.on('did-navigate-in-page', onNavigation);
+  webContents.on('page-title-updated', (_event, title) => {
+    if (tab.showingErrorPage || !isHTTPURL(webContents.getURL())) return;
+    tab.title = title || tab.url;
     recordHistory(tab.url, title, false);
     sendTabs();
   });
-  wc.on('page-favicon-updated', (_e, favicons) => {
-    const icon = favicons && favicons[0];
+  webContents.on('page-favicon-updated', (_event, favicons) => {
+    const icon = favicons?.[0];
     if (typeof icon === 'string' && /^(https?:|data:image\/)/i.test(icon)) {
       tab.favicon = icon;
       sendTabs();
     }
   });
-  wc.on('did-fail-load', (_e, code, desc, failedURL, isMainFrame) => {
-    if (isMainFrame && code !== -3 && !failedURL.startsWith('data:')) {
-      tab.url = failedURL;
-      tab.title = 'Не удалось загрузить страницу';
-      tab.loading = false;
-      sendTabs();
-      wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(errorPageHTML(failedURL, code, desc)));
+  webContents.on('did-fail-load', (_event, code, description, failedURL, isMainFrame) => {
+    if (isMainFrame && code !== -3 && !String(failedURL).startsWith('data:')) {
+      showLoadError(tab, failedURL || url, code, description);
     }
   });
-  wc.on('will-navigate', (event, targetUrl) => {
-    let protocol = '';
-    try { protocol = new URL(targetUrl).protocol; } catch { /* block malformed target */ }
-    if (protocol === 'http:' || protocol === 'https:' || protocol === 'blob:') return;
-    event.preventDefault();
-    if (protocol === 'mailto:' || protocol === 'tel:') shell.openExternal(targetUrl);
+  webContents.on('render-process-gone', (_event, details) => {
+    showLoadError(tab, tab.url || url, details?.reason || 'RENDERER_GONE', 'Вкладка неожиданно завершила работу. Попробуй загрузить страницу ещё раз.');
   });
-  wc.setWindowOpenHandler(({ url: newUrl }) => {
-    if (/^https?:\/\//i.test(newUrl)) createTab(newUrl);
-    else if (/^(mailto|tel):/i.test(newUrl)) shell.openExternal(newUrl);
+  webContents.on('will-navigate', (event, targetURL) => {
+    let protocol = '';
+    try { protocol = new URL(targetURL).protocol; } catch { /* reject malformed destinations */ }
+    if (['http:', 'https:', 'blob:'].includes(protocol)) return;
+    event.preventDefault();
+    if (protocol === 'mailto:' || protocol === 'tel:') shell.openExternal(targetURL);
+  });
+  webContents.setWindowOpenHandler(({ url: targetURL }) => {
+    if (isHTTPURL(targetURL)) createTab(targetURL);
+    else if (/^(mailto|tel):/i.test(targetURL)) shell.openExternal(targetURL);
     return { action: 'deny' };
   });
-  wc.on('context-menu', (_e, params) => showContextMenu(params, wc));
-  attachShortcuts(wc);
+  webContents.on('context-menu', (_event, params) => showContextMenu(params, webContents));
+  webContents.on('found-in-page', (_event, result) => {
+    if (win && !win.isDestroyed()) win.webContents.send('find-result', {
+      activeMatchOrdinal: result.activeMatchOrdinal,
+      matches: result.matches,
+      finalUpdate: result.finalUpdate,
+    });
+  });
+  attachShortcuts(webContents);
 
   win.contentView.addChildView(view);
   view.setVisible(false);
-  wc.loadURL(url);
+  webContents.loadURL(url).catch((error) => {
+    showLoadError(tab, url, error.code || 'LOAD_FAILED', error.message);
+  });
 }
 
-function isHTTPURL(value) {
-  try {
-    const protocol = new URL(value).protocol;
-    return protocol === 'http:' || protocol === 'https:';
-  } catch {
-    return false;
+function loadTabURL(tab, url) {
+  if (!tab || !isHTTPURL(url)) return;
+  if (!tab.view) {
+    attachView(tab, url);
+  } else {
+    tab.url = url;
+    tab.title = 'Загрузка…';
+    tab.loading = true;
+    tab.failedURL = null;
+    tab.showingErrorPage = false;
+    tab.handlingErrorFor = null;
+    tab.view.webContents.loadURL(url).catch((error) => {
+      showLoadError(tab, url, error.code || 'LOAD_FAILED', error.message);
+    });
   }
+  activateTab(tab.id);
+  sendTabs();
 }
 
-function createTab(url, { activate = true } = {}) {
+function createTab(url = null, { activate = true } = {}) {
   if (url && !isHTTPURL(url)) return null;
   const tab = {
-    id: nextTabId++, view: null, url: url || '', title: 'Новая вкладка',
-    favicon: '', loading: false, canGoBack: false, canGoForward: false, isNewTab: !url,
+    id: nextTabId++, view: null, url: url || '', title: 'Новая вкладка', favicon: '',
+    loading: false, canGoBack: false, canGoForward: false, isNewTab: !url,
+    failedURL: null, errorCode: null, errorDescription: null, showingErrorPage: false,
   };
   tabs.push(tab);
   if (url) attachView(tab, url);
   if (activate) activateTab(tab.id);
   sendTabs();
+  persistSession();
   return tab;
 }
-
 function activateTab(id) {
-  const tab = tabs.find((t) => t.id === id);
+  const tab = tabs.find((entry) => entry.id === Number(id));
   if (!tab) return;
-  activeTabId = id;
-  for (const t of tabs) {
-    if (t.view) t.view.setVisible(t.id === id);
-  }
+  activeTabId = tab.id;
+  tabs.forEach((entry) => { if (entry.view) entry.view.setVisible(entry.id === tab.id); });
   layoutViews();
   sendTabs();
 }
-
 function closeTab(id) {
-  const idx = tabs.findIndex((t) => t.id === id);
-  if (idx === -1) return;
-  const [tab] = tabs.splice(idx, 1);
+  const index = tabs.findIndex((tab) => tab.id === Number(id));
+  if (index < 0) return;
+  const [tab] = tabs.splice(index, 1);
   if (tab.view) {
-    win.contentView.removeChildView(tab.view);
-    tab.view.webContents.close();
+    if (win && !win.isDestroyed()) win.contentView.removeChildView(tab.view);
+    if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
   }
-  if (activeTabId === id) {
-    const next = tabs[Math.min(idx, tabs.length - 1)];
+  if (activeTabId === Number(id)) {
+    const next = tabs[Math.min(index, tabs.length - 1)];
     if (next) activateTab(next.id);
-    else { activeTabId = null; createTab(null); }
+    else {
+      activeTabId = null;
+      createTab(null);
+    }
   }
+  persistSession();
   sendTabs();
 }
-
-function cycleTab(dir) {
+function cycleTab(direction) {
   if (!tabs.length) return;
-  const idx = tabs.findIndex((t) => t.id === activeTabId);
-  const next = tabs[(idx + dir + tabs.length) % tabs.length];
-  activateTab(next.id);
+  const index = tabs.findIndex((tab) => tab.id === activeTabId);
+  activateTab(tabs[(index + direction + tabs.length) % tabs.length].id);
 }
-
-// Keep browser shortcuts available when a webContentsView has keyboard focus.
-function attachShortcuts(wc) {
-  wc.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown') return;
-    const ctrl = input.control || input.meta;
-    const key = String(input.key || '').toLowerCase();
-    const act = (fn) => { event.preventDefault(); fn(); };
-    if (ctrl && key === 't') act(() => createTab(null));
-    else if (ctrl && key === 'w') act(() => closeTab(activeTabId));
-    else if (ctrl && key === 'r') act(() => wc.reload());
-    else if (ctrl && key === 'l') act(() => win && win.webContents.send('focus-address'));
-    else if (ctrl && key === 'h') act(() => win && win.webContents.send('open-panel', 'history'));
-    else if (ctrl && key === 'j') act(() => win && win.webContents.send('open-panel', 'downloads'));
-    else if (ctrl && key === 'd') act(() => win && win.webContents.send('toggle-bookmark'));
-    else if (input.alt && key === 'arrowleft') act(() => wc.goBack());
-    else if (input.alt && key === 'arrowright') act(() => wc.goForward());
-    else if (ctrl && key === 'tab') act(() => cycleTab(input.shift ? -1 : 1));
-    else if (ctrl && /^[1-9]$/.test(key)) {
-      const tab = tabs[Number(key) - 1];
-      if (tab) act(() => activateTab(tab.id));
-    }
+function reloadActiveTab() {
+  const tab = activeTab();
+  if (!tab?.view) return;
+  if (tab.failedURL) loadTabURL(tab, tab.failedURL);
+  else tab.view.webContents.reload();
+}
+function updateZoom(value) {
+  settings.zoomFactor = clamp(value, 0.5, 2);
+  tabs.forEach((tab) => {
+    if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.setZoomFactor(settings.zoomFactor);
   });
-}
-
-function showContextMenu(params, wc) {
-  const menu = new Menu();
-  const add = (item) => menu.append(new MenuItem(item));
-  if (params.linkURL) {
-    add({ label: 'Открыть ссылку в новой вкладке', click: () => createTab(params.linkURL) });
-    add({ label: 'Копировать адрес ссылки', click: () => clipboard.writeText(params.linkURL) });
-    add({ type: 'separator' });
-  }
-  if (params.mediaType === 'image' && params.srcURL) {
-    add({ label: 'Открыть изображение в новой вкладке', click: () => createTab(params.srcURL) });
-    add({ type: 'separator' });
-  }
-  add({ label: 'Назад', enabled: wc.canGoBack(), click: () => wc.goBack() });
-  add({ label: 'Вперёд', enabled: wc.canGoForward(), click: () => wc.goForward() });
-  add({ label: 'Обновить', click: () => wc.reload() });
-  add({ type: 'separator' });
-  if (params.isEditable) {
-    add({ label: 'Вырезать', role: 'cut' });
-    add({ label: 'Копировать', role: 'copy' });
-    add({ label: 'Вставить', role: 'paste' });
-    add({ label: 'Выбрать всё', role: 'selectAll' });
-  } else if (params.selectionText) {
-    add({ label: 'Копировать', role: 'copy' });
-    add({ label: 'Выбрать всё', role: 'selectAll' });
-  } else {
-    add({ label: 'Выбрать всё', role: 'selectAll' });
-  }
-  add({ type: 'separator' });
-  add({ label: 'Показать код элемента', click: () => wc.openDevTools({ mode: 'detach' }) });
-  menu.popup({ window: win });
+  sendSettings();
 }
 
 /* ------------------------------------------------------------------ */
@@ -349,49 +491,63 @@ function showContextMenu(params, wc) {
 /* ------------------------------------------------------------------ */
 const restoredDownloads = loadJSON('downloads.json', []);
 const downloads = new Map((Array.isArray(restoredDownloads) ? restoredDownloads : [])
-  .filter((item) => item && typeof item.id === 'string' && typeof item.path === 'string')
-  .map((item) => [item.id, { ...item, state: item.state === 'progressing' ? 'interrupted' : item.state }]));
-let downloadsSaveTimer = null;
+  .filter((entry) => entry && typeof entry.id === 'string' && typeof entry.path === 'string')
+  .map((entry) => [entry.id, { ...entry, state: entry.state === 'progressing' ? 'interrupted' : entry.state }]));
 function persistDownloads() {
   clearTimeout(downloadsSaveTimer);
   downloadsSaveTimer = setTimeout(() => {
-    const recent = [...downloads.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 200);
-    saveJSON('downloads.json', recent);
-  }, 350);
+    saveJSON('downloads.json', [...downloads.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 200));
+  }, 300);
 }
 function sendDownloads() {
   const list = [...downloads.values()].sort((a, b) => b.startTime - a.startTime);
-  if (win) win.webContents.send('downloads-updated', list);
+  if (win && !win.isDestroyed()) win.webContents.send('downloads-updated', list);
   persistDownloads();
+}
+function uniqueDownloadPath(directory, filename) {
+  const safeName = path.basename(filename || 'download');
+  const parsed = path.parse(safeName);
+  let candidate = path.join(directory, safeName);
+  let index = 1;
+  while (fs.existsSync(candidate)) candidate = path.join(directory, `${parsed.name} (${index++})${parsed.ext}`);
+  return candidate;
 }
 function installDownloadHandler() {
   browserSession.on('will-download', (_event, item) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const filename = path.basename(item.getFilename());
-    const downloadDir = app.getPath('downloads');
-    const parsed = path.parse(filename);
-    let savePath = path.join(downloadDir, filename);
-    let suffix = 1;
-    while (fs.existsSync(savePath)) {
-      savePath = path.join(downloadDir, `${parsed.name} (${suffix++})${parsed.ext}`);
+    const directory = settings.downloadPath || app.getPath('downloads');
+    let savePath = '';
+    if (settings.askDownloadLocation) {
+      item.setSaveDialogOptions({
+        defaultPath: path.join(directory, filename),
+        buttonLabel: 'Сохранить',
+        title: 'Сохранить файл',
+      });
+    } else {
+      savePath = uniqueDownloadPath(directory, filename);
+      item.setSavePath(savePath);
     }
-    item.setSavePath(savePath);
     const record = {
-      id, filename, path: savePath,
-      received: 0, total: item.getTotalBytes() || 0,
+      id, filename, path: savePath, received: 0, total: item.getTotalBytes() || 0,
       state: 'progressing', startTime: Date.now(),
     };
     downloads.set(id, record);
+    downloadItems.set(id, item);
     sendDownloads();
     item.on('updated', () => {
       record.received = item.getReceivedBytes();
       record.total = item.getTotalBytes() || record.total;
+      if (item.getSavePath()) record.path = item.getSavePath();
       sendDownloads();
     });
-    item.on('done', (_e, state) => {
-      record.state = state; // 'completed' | 'cancelled' | 'interrupted'
+    item.on('done', (_event, state) => {
+      record.state = state;
       record.received = item.getReceivedBytes();
       record.total = item.getTotalBytes() || record.total;
+      record.path = item.getSavePath() || record.path;
+      if (record.path) record.filename = path.basename(record.path);
+      downloadItems.delete(id);
       sendDownloads();
     });
   });
@@ -400,99 +556,188 @@ function installDownloadHandler() {
 /* ------------------------------------------------------------------ */
 /* IPC                                                                 */
 /* ------------------------------------------------------------------ */
-ipcMain.handle('window:minimize', () => win.minimize());
-ipcMain.handle('window:toggle-maximize', () => (win.isMaximized() ? win.unmaximize() : win.maximize()));
-ipcMain.handle('window:close', () => win.close());
-ipcMain.handle('window:is-maximized', () => win.isMaximized());
-ipcMain.handle('layout:set', (_e, h) => { headerHeight = Math.round(h) || headerHeight; layoutViews(); });
+ipcMain.handle('window:minimize', () => win?.minimize());
+ipcMain.handle('window:toggle-maximize', () => {
+  if (!win) return false;
+  if (win.isMaximized()) win.unmaximize(); else win.maximize();
+  return win.isMaximized();
+});
+ipcMain.handle('window:close', () => win?.close());
+ipcMain.handle('window:is-maximized', () => Boolean(win?.isMaximized()));
+ipcMain.handle('layout:set', (_event, height) => {
+  headerHeight = clamp(height, 40, 150);
+  layoutViews();
+});
+ipcMain.handle('view:set-layout', (_event, visible, panelWidth) => {
+  const bounds = win?.getContentBounds();
+  sidePanelWidth = bounds && visible !== false
+    ? clamp(panelWidth, 0, Math.max(0, bounds.width - 320))
+    : 0;
+  const tab = activeTab();
+  if (tab?.view) tab.view.setVisible(visible !== false);
+  layoutViews();
+});
 
-ipcMain.handle('tab:new', (_e, url) => createTab(url || null));
-ipcMain.handle('tab:close', (_e, id) => closeTab(id));
-ipcMain.handle('tab:activate', (_e, id) => activateTab(id));
-
-ipcMain.handle('nav:back', () => { const t = activeTab(); if (t && t.view) t.view.webContents.goBack(); });
-ipcMain.handle('nav:forward', () => { const t = activeTab(); if (t && t.view) t.view.webContents.goForward(); });
-ipcMain.handle('nav:reload', () => { const t = activeTab(); if (t && t.view) t.view.webContents.reload(); });
-ipcMain.handle('nav:stop', () => { const t = activeTab(); if (t && t.view) t.view.webContents.stop(); });
+ipcMain.handle('tab:new', (_event, url) => createTab(url || null));
+ipcMain.handle('tab:close', (_event, id) => closeTab(id));
+ipcMain.handle('tab:activate', (_event, id) => activateTab(id));
+ipcMain.handle('tab:close-others', (_event, id) => {
+  const keep = tabs.find((tab) => tab.id === Number(id));
+  if (!keep) return;
+  for (const tab of [...tabs]) if (tab.id !== keep.id) closeTab(tab.id);
+  activateTab(keep.id);
+});
+ipcMain.handle('nav:back', () => { const tab = activeTab(); if (tab?.view?.webContents.canGoBack()) tab.view.webContents.goBack(); });
+ipcMain.handle('nav:forward', () => { const tab = activeTab(); if (tab?.view?.webContents.canGoForward()) tab.view.webContents.goForward(); });
+ipcMain.handle('nav:reload', () => reloadActiveTab());
+ipcMain.handle('nav:stop', () => { const tab = activeTab(); tab?.view?.webContents.stop(); });
 ipcMain.handle('nav:home', () => {
-  const t = activeTab();
-  if (t && t.view) { win.contentView.removeChildView(t.view); t.view.webContents.close(); }
-  if (t) { t.view = null; t.isNewTab = true; t.url = ''; t.title = 'Новая вкладка'; t.favicon = ''; }
-  activateTab(t ? t.id : activeTabId);
+  const tab = activeTab();
+  if (!tab) return createTab(null);
+  if (tab.view) {
+    if (win && !win.isDestroyed()) win.contentView.removeChildView(tab.view);
+    if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+  }
+  Object.assign(tab, {
+    view: null, url: '', title: 'Новая вкладка', favicon: '', loading: false,
+    canGoBack: false, canGoForward: false, isNewTab: true, failedURL: null,
+    showingErrorPage: false, errorCode: null, errorDescription: null,
+  });
+  activateTab(tab.id);
+  persistSession();
   sendTabs();
 });
-ipcMain.handle('nav:go', (_e, input) => {
+ipcMain.handle('nav:go', (_event, input) => {
   const url = resolveInput(input);
   if (!url) return;
-  const t = activeTab();
-  if (!t) { createTab(url); return; }
-  if (t.isNewTab) {
-    attachView(t, url);
-    activateTab(t.id); // makes the fresh view visible + laid out
-    sendTabs();
-    return;
-  }
-  t.view.webContents.loadURL(url);
+  let tab = activeTab();
+  if (!tab) tab = createTab(null);
+  loadTabURL(tab, url);
 });
-
+ipcMain.handle('nav:find', (_event, query, options) => {
+  const tab = activeTab();
+  if (tab?.view && query) tab.view.webContents.findInPage(String(query), {
+    forward: options?.forward !== false,
+    findNext: Boolean(options?.findNext),
+    matchCase: Boolean(options?.matchCase),
+  });
+});
+ipcMain.handle('nav:stop-find', () => {
+  const tab = activeTab();
+  if (tab?.view) tab.view.webContents.stopFindInPage('clearSelection');
+});
+ipcMain.handle('nav:set-zoom', (_event, value) => updateZoom(value));
 ipcMain.handle('history:get', () => getHistory());
-ipcMain.handle('history:search', (_e, q) => searchHistory(q));
+ipcMain.handle('history:search', (_event, query) => searchHistory(query));
 ipcMain.handle('history:clear', () => { historyMap = {}; persistHistory(); });
-ipcMain.handle('history:remove', (_e, url) => { delete historyMap[url]; persistHistory(); });
-
+ipcMain.handle('history:remove', (_event, url) => { delete historyMap[url]; persistHistory(); });
 ipcMain.handle('downloads:get', () => [...downloads.values()].sort((a, b) => b.startTime - a.startTime));
-ipcMain.handle('downloads:open', (_e, id) => { const r = downloads.get(id); if (r) shell.openPath(r.path); });
-ipcMain.handle('downloads:folder', (_e, id) => { const r = downloads.get(id); if (r) shell.showItemInFolder(r.path); });
-ipcMain.handle('downloads:clear', () => { downloads.clear(); sendDownloads(); });
-
+ipcMain.handle('downloads:open', (_event, id) => {
+  const item = downloads.get(id);
+  if (item?.path && item.state === 'completed') return shell.openPath(item.path);
+  return '';
+});
+ipcMain.handle('downloads:folder', (_event, id) => {
+  const item = downloads.get(id);
+  if (item?.path) shell.showItemInFolder(item.path);
+});
+ipcMain.handle('downloads:cancel', (_event, id) => downloadItems.get(id)?.cancel());
+ipcMain.handle('downloads:clear', () => {
+  for (const [id, entry] of downloads) if (entry.state !== 'progressing') downloads.delete(id);
+  sendDownloads();
+});
 ipcMain.handle('bookmarks:get', () => bookmarks);
-ipcMain.handle('bookmarks:add', (_e, url, title) => {
-  if (!bookmarks.some((b) => b.url === url)) {
-    bookmarks.push({ url, title: title || url, time: Date.now() });
+ipcMain.handle('bookmarks:add', (_event, url, title) => {
+  if (isHTTPURL(url) && !bookmarks.some((bookmark) => bookmark.url === url)) {
+    bookmarks.push({ url, title: String(title || url).slice(0, 300), time: Date.now() });
     saveJSON('bookmarks.json', bookmarks);
   }
   return bookmarks;
 });
-ipcMain.handle('bookmarks:remove', (_e, url) => {
-  bookmarks = bookmarks.filter((b) => b.url !== url);
+ipcMain.handle('bookmarks:remove', (_event, url) => {
+  bookmarks = bookmarks.filter((bookmark) => bookmark.url !== url);
   saveJSON('bookmarks.json', bookmarks);
   return bookmarks;
 });
-
 ipcMain.handle('settings:get', () => settings);
-ipcMain.handle('settings:set', (_e, partial) => {
-  if (partial && typeof partial === 'object') {
-    if (['p3', 'p4', 'p5'].includes(partial.theme)) settings.theme = partial.theme;
-    if (Object.prototype.hasOwnProperty.call(SEARCH_ENGINES, partial.searchEngine)) {
-      settings.searchEngine = partial.searchEngine;
-    }
+ipcMain.handle('settings:set', (_event, partial) => {
+  if (!partial || typeof partial !== 'object') return settings;
+  if (THEMES.has(partial.theme)) settings.theme = partial.theme;
+  if (Object.hasOwn(SEARCH_ENGINES, partial.searchEngine)) settings.searchEngine = partial.searchEngine;
+  for (const key of ['askDownloadLocation', 'restoreSession', 'doNotTrack', 'reduceMotion']) {
+    if (typeof partial[key] === 'boolean') settings[key] = partial[key];
   }
-  saveJSON('settings.json', settings);
-  if (win) win.webContents.send('settings-updated', settings);
+  if (Object.hasOwn(partial, 'zoomFactor')) settings.zoomFactor = clamp(partial.zoomFactor, 0.5, 2);
+  if (Object.hasOwn(partial, 'downloadPath') && typeof partial.downloadPath === 'string') settings.downloadPath = partial.downloadPath;
+  tabs.forEach((tab) => {
+    if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.setZoomFactor(settings.zoomFactor);
+  });
+  sendSettings();
+  persistSession();
   return settings;
 });
-
-ipcMain.handle('view:set-visible', (_e, visible) => {
-  const t = activeTab();
-  if (t && t.view) t.view.setVisible(!!visible);
+ipcMain.handle('settings:choose-download-path', async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Выбери папку для загрузок',
+    defaultPath: settings.downloadPath || app.getPath('downloads'),
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (!result.canceled && result.filePaths[0]) {
+    settings.downloadPath = result.filePaths[0];
+    sendSettings();
+  }
+  return settings.downloadPath;
 });
-
+ipcMain.handle('settings:reset', () => {
+  settings = { ...DEFAULT_SETTINGS };
+  sendSettings();
+  tabs.forEach((tab) => {
+    if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.setZoomFactor(settings.zoomFactor);
+  });
+  persistSession();
+  return settings;
+});
+ipcMain.handle('privacy:clear-data', async () => {
+  historyMap = {};
+  persistHistory();
+  await Promise.all([
+    browserSession.clearCache(),
+    browserSession.clearStorageData({
+      storages: ['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage', 'websql', 'filesystem'],
+    }),
+    browserSession.clearAuthCache(),
+  ]);
+  return true;
+});
 /* ------------------------------------------------------------------ */
-/* App lifecycle                                                       */
+/* Startup / shutdown                                                   */
 /* ------------------------------------------------------------------ */
+function installPrivacyHeaders() {
+  browserSession.webRequest.onBeforeSendHeaders(
+    { urls: ['http://*/*', 'https://*/*'] },
+    (details, callback) => {
+      const requestHeaders = { ...details.requestHeaders };
+      if (settings.doNotTrack) requestHeaders.DNT = '1';
+      else delete requestHeaders.DNT;
+      callback({ requestHeaders });
+    },
+  );
+}
 function createWindow() {
   win = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 900,
-    minHeight: 600,
+    minWidth: 820,
+    minHeight: 560,
     frame: false,
-    backgroundColor: '#050b18',
+    backgroundColor: '#07111f',
     autoHideMenuBar: true,
+    title: 'STW',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
   Menu.setApplicationMenu(null);
@@ -504,44 +749,50 @@ function createWindow() {
     win.webContents.send('window-state', win.isMaximized());
   });
   win.on('resize', layoutViews);
-  win.on('maximize', () => {
-    layoutViews();
-    if (win) win.webContents.send('window-state', true);
-  });
-  win.on('unmaximize', () => {
-    layoutViews();
-    if (win) win.webContents.send('window-state', false);
-  });
+  win.on('maximize', () => { layoutViews(); win?.webContents.send('window-state', true); });
+  win.on('unmaximize', () => { layoutViews(); win?.webContents.send('window-state', false); });
+  win.on('close', persistSession);
   win.on('closed', () => {
     const oldTabs = tabs.splice(0);
     activeTabId = null;
     win = null;
-    for (const tab of oldTabs) {
+    oldTabs.forEach((tab) => {
       if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.close();
-    }
+    });
   });
+}
+function openStartupTabs() {
+  const previous = settings.restoreSession ? loadJSON('session-tabs.json', []) : [];
+  const urls = Array.isArray(previous) ? previous.filter(isHTTPURL).slice(-SESSION_TAB_CAP) : [];
+  if (!urls.length) {
+    createTab(null);
+    return;
+  }
+  urls.forEach((url) => createTab(url, { activate: false }));
+  activateTab(tabs[tabs.length - 1].id);
 }
 
 app.on('before-quit', () => {
   clearTimeout(historySaveTimer);
-  saveJSON('history.json', historyMap);
   clearTimeout(downloadsSaveTimer);
+  saveJSON('history.json', historyMap);
   saveJSON('downloads.json', [...downloads.values()].sort((a, b) => b.startTime - a.startTime).slice(0, 200));
+  persistSession();
 });
 
 app.whenReady().then(() => {
   browserSession = session.fromPartition('persist:stw');
   installDownloadHandler();
+  installPrivacyHeaders();
   createWindow();
-  createTab(null); // start page
+  openStartupTabs();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
-      if (!tabs.length) createTab(null);
+      if (!tabs.length) openStartupTabs();
     }
   });
 });
-
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

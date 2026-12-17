@@ -1,6 +1,6 @@
 {
   "name": "stw-browser",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "STW — a Persona-styled Chromium browser (P3 Reload / P4 Revival / P5 Royal themes)",
   "main": "main.js",
   "scripts": {
@@ -22,8 +22,17 @@
       "assets/**/*",
       "package.json"
     ],
-    "win": { "target": "nsis" },
-    "mac": { "target": "dmg" },
-    "linux": { "target": "AppImage" }
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "mac": {
+      "target": "dmg"
+    },
+    "linux": {
+      "target": "AppImage"
+    }
   }
 }

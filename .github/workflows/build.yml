@@ -1,17 +1,42 @@
-name: Build EXE
-on: [push, workflow_dispatch]
+name: Build STW Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+      - arena/8de1f7ab-stw
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
-  build:
+  build-windows:
+    name: Windows installer and portable app
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out STW
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm install
-      - run: npm install electron-builder --save-dev
-      - run: npx electron-builder --win portable
-      - uses: actions/upload-artifact@v4
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Check JavaScript syntax
+        run: npm run check
+
+      - name: Build Windows EXE files
+        run: npm run dist -- --win
+
+      - name: Upload Windows builds
+        uses: actions/upload-artifact@v4
         with:
-          name: STW-Browser-Windows
+          name: STW-Windows-EXE
           path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 30

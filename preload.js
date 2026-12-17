@@ -1,57 +1,67 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 
+const on = (channel, callback) => ipcRenderer.on(channel, (_event, data) => callback(data));
+
 contextBridge.exposeInMainWorld('stw', {
-  // window controls
+  // Window chrome
   minimize: () => ipcRenderer.invoke('window:minimize'),
   toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
   close: () => ipcRenderer.invoke('window:close'),
   isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
-  setLayout: (h) => ipcRenderer.invoke('layout:set', h),
+  setLayout: (height) => ipcRenderer.invoke('layout:set', height),
+  setViewLayout: (visible, panelWidth = 0) => ipcRenderer.invoke('view:set-layout', visible, panelWidth),
 
-  // tabs
+  // Tabs
   newTab: (url) => ipcRenderer.invoke('tab:new', url),
   closeTab: (id) => ipcRenderer.invoke('tab:close', id),
+  closeOtherTabs: (id) => ipcRenderer.invoke('tab:close-others', id),
   activateTab: (id) => ipcRenderer.invoke('tab:activate', id),
-  onTabsUpdated: (cb) => ipcRenderer.on('tabs-updated', (_e, data) => cb(data)),
+  onTabsUpdated: (callback) => on('tabs-updated', callback),
 
-  // navigation
+  // Navigation
   back: () => ipcRenderer.invoke('nav:back'),
   forward: () => ipcRenderer.invoke('nav:forward'),
   reload: () => ipcRenderer.invoke('nav:reload'),
   stop: () => ipcRenderer.invoke('nav:stop'),
   home: () => ipcRenderer.invoke('nav:home'),
   go: (input) => ipcRenderer.invoke('nav:go', input),
+  find: (query, options) => ipcRenderer.invoke('nav:find', query, options),
+  stopFind: () => ipcRenderer.invoke('nav:stop-find'),
+  setZoom: (factor) => ipcRenderer.invoke('nav:set-zoom', factor),
+  onFindResult: (callback) => on('find-result', callback),
 
-  // history
+  // History
   getHistory: () => ipcRenderer.invoke('history:get'),
-  searchHistory: (q) => ipcRenderer.invoke('history:search', q),
+  searchHistory: (query) => ipcRenderer.invoke('history:search', query),
   clearHistory: () => ipcRenderer.invoke('history:clear'),
   removeHistory: (url) => ipcRenderer.invoke('history:remove', url),
 
-  // downloads
+  // Downloads
   getDownloads: () => ipcRenderer.invoke('downloads:get'),
   openDownload: (id) => ipcRenderer.invoke('downloads:open', id),
   showDownloadInFolder: (id) => ipcRenderer.invoke('downloads:folder', id),
+  cancelDownload: (id) => ipcRenderer.invoke('downloads:cancel', id),
   clearDownloads: () => ipcRenderer.invoke('downloads:clear'),
-  onDownloadsUpdated: (cb) => ipcRenderer.on('downloads-updated', (_e, data) => cb(data)),
+  onDownloadsUpdated: (callback) => on('downloads-updated', callback),
 
-  // bookmarks
+  // Bookmarks
   getBookmarks: () => ipcRenderer.invoke('bookmarks:get'),
   addBookmark: (url, title) => ipcRenderer.invoke('bookmarks:add', url, title),
   removeBookmark: (url) => ipcRenderer.invoke('bookmarks:remove', url),
 
-  // settings
+  // Browser settings / privacy
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setSettings: (partial) => ipcRenderer.invoke('settings:set', partial),
-  onSettingsUpdated: (cb) => ipcRenderer.on('settings-updated', (_e, data) => cb(data)),
+  resetSettings: () => ipcRenderer.invoke('settings:reset'),
+  chooseDownloadPath: () => ipcRenderer.invoke('settings:choose-download-path'),
+  clearBrowsingData: () => ipcRenderer.invoke('privacy:clear-data'),
+  onSettingsUpdated: (callback) => on('settings-updated', callback),
 
-  // renderer overlay coordination
-  setViewVisible: (v) => ipcRenderer.invoke('view:set-visible', v),
-
-  // shortcuts forwarded from web pages
-  onFocusAddress: (cb) => ipcRenderer.on('focus-address', () => cb()),
-  onOpenPanel: (cb) => ipcRenderer.on('open-panel', (_e, name) => cb(name)),
-  onToggleBookmark: (cb) => ipcRenderer.on('toggle-bookmark', () => cb()),
-  onWindowState: (cb) => ipcRenderer.on('window-state', (_e, maximized) => cb(maximized)),
+  // Renderer actions requested while a site has focus
+  onFocusAddress: (callback) => ipcRenderer.on('focus-address', callback),
+  onOpenPanel: (callback) => on('open-panel', callback),
+  onOpenFind: (callback) => ipcRenderer.on('open-find', callback),
+  onToggleBookmark: (callback) => ipcRenderer.on('toggle-bookmark', callback),
+  onWindowState: (callback) => on('window-state', callback),
 });
